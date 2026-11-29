@@ -227,31 +227,50 @@ function saveSettings() {
   writeJson(SETTINGS_FILE, s);
 }
 
+// Each row of OurAirports' airports.csv (streamed, 12 MB), to `fn`; stops early when it returns true.
+async function eachAirportRow(fn) {
+  const r = await fetchT(AIRPORTS_URL, {}, 60_000);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const rl = readline.createInterface({ input: require('stream').Readable.fromWeb(r.body), crlfDelay: Infinity });
+  let cols = null;
+  for await (const line of rl) {
+    const f = (line.match(/("([^"]|"")*"|[^,]*)(,|$)/g) || []).map((x) => x.replace(/,$/, '').replace(/^"|"$/g, '').replace(/""/g, '"'));
+    if (!cols) {
+      cols = f;
+      continue;
+    }
+    if (fn(Object.fromEntries(cols.map((c, i) => [c, f[i]])))) {
+      rl.close();
+      break;
+    }
+  }
+}
+const airportOfRow = (row) => ({ icao: (row.icao_code || row.gps_code || row.ident).toUpperCase(), iata: row.iata_code || '', name: row.name,
+  lat: Number(row.latitude_deg), lon: Number(row.longitude_deg), elev: Number(row.elevation_ft) || 0 });
+// An airport by ICAO code (CYHZ) or, three letters, IATA code (YHZ); null if OurAirports doesn't have it.
+async function findAirport(code) {
+  code = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!code) return null;
+  let ap = null, byIata = null;
+  await eachAirportRow((row) => {
+    if (row.ident === code || row.gps_code === code || row.icao_code === code) return !!(ap = airportOfRow(row));
+    if (code.length === 3 && row.iata_code === code && !byIata) byIata = airportOfRow(row);
+  });
+  return ap || byIata;
+}
+
+// The home airport: the one chosen on the card's Local Airport tab (settings.airportIcao), else AIRPORT in .env, e.g.
 // AIRPORT=KBOS -> name, position and elevation from OurAirports (cached in data/airport.json). Any of
-// AIRPORT_NAME / AIRPORT_IATA / AIRPORT_LAT / AIRPORT_LON / AIRPORT_ELEV in .env override what it finds.
+// AIRPORT_NAME / AIRPORT_IATA / AIRPORT_LAT / AIRPORT_LON / AIRPORT_ELEV in .env override what it finds (for the .env one).
 async function loadAirport() {
-  const icao = env('AIRPORT').toUpperCase();
-  if (!icao) return log('no AIRPORT set: landing alerts are off');
+  const envIcao = env('AIRPORT').toUpperCase();
+  const icao = (settings.airportIcao || envIcao).toUpperCase();
+  if (!icao) return log('no AIRPORT set: landing alerts and the airport log are off');
   let ap = readJson(AIRPORT_FILE, null);
   if (!ap || ap.icao !== icao) {
     ap = null;
     try {
-      const r = await fetchT(AIRPORTS_URL, {}, 60_000);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const rl = readline.createInterface({ input: require('stream').Readable.fromWeb(r.body), crlfDelay: Infinity });
-      let cols = null;
-      for await (const line of rl) {
-        const f = (line.match(/("([^"]|"")*"|[^,]*)(,|$)/g) || []).map((x) => x.replace(/,$/, '').replace(/^"|"$/g, '').replace(/""/g, '"'));
-        if (!cols) {
-          cols = f;
-          continue;
-        }
-        const row = Object.fromEntries(cols.map((c, i) => [c, f[i]]));
-        if (row.ident === icao || row.gps_code === icao || row.icao_code === icao) {
-          ap = { icao, iata: row.iata_code || '', name: row.name, lat: Number(row.latitude_deg), lon: Number(row.longitude_deg), elev: Number(row.elevation_ft) || 0 };
-          break;
-        }
-      }
+      ap = await findAirport(icao);
       if (ap) writeJson(AIRPORT_FILE, ap);
       else log(`airport ${icao} not found in OurAirports`);
     } catch (e) {
@@ -259,15 +278,58 @@ async function loadAirport() {
     }
   }
   ap = { icao, iata: '', name: icao, lat: NaN, lon: NaN, elev: 0, ...(ap || {}) };
-  if (env('AIRPORT_NAME')) ap.name = env('AIRPORT_NAME');
-  if (env('AIRPORT_IATA')) ap.iata = env('AIRPORT_IATA').toUpperCase();
-  ap.lat = num('AIRPORT_LAT', ap.lat);
-  ap.lon = num('AIRPORT_LON', ap.lon);
-  ap.elev = num('AIRPORT_ELEV', ap.elev);
+  if (icao === envIcao) {
+    if (env('AIRPORT_NAME')) ap.name = env('AIRPORT_NAME');
+    if (env('AIRPORT_IATA')) ap.iata = env('AIRPORT_IATA').toUpperCase();
+    ap.lat = num('AIRPORT_LAT', ap.lat);
+    ap.lon = num('AIRPORT_LON', ap.lon);
+    ap.elev = num('AIRPORT_ELEV', ap.elev);
+  }
   if (!Number.isFinite(ap.lat) || !Number.isFinite(ap.lon)) return log(`airport ${icao}: no position, set AIRPORT_LAT/AIRPORT_LON`);
   settings.airport = ap;
   log(`airport: ${ap.icao} ${ap.iata} ${ap.name} (${ap.lat}, ${ap.lon}, ${ap.elev} ft)`);
+  if (movesIcao !== ap.icao) {
+    tracks.clear();
+    loadMoves(ap.icao);
+  }
   loadRunways(ap).catch((e) => log('runway lookup failed:', e.message));
+}
+
+// The owner picks the home airport on the Local Airport tab (ICAO or IATA code). Runways, landing alerts and the
+// airport log follow it; each airport keeps its own log.
+async function setAirport(code) {
+  const ap = await findAirport(code);
+  if (!ap || !Number.isFinite(ap.lat)) return { status: 404, body: { error: `no airport ${String(code).toUpperCase()} in OurAirports` } };
+  writeJson(AIRPORT_FILE, ap);
+  settings.airportIcao = ap.icao;
+  saveSettings();
+  runways = [];
+  await loadAirport();
+  return { status: 200, body: { airport: settings.airport } };
+}
+
+// The nearest airports with scheduled service to the receiver (for the airport picker), worked out once and kept in
+// data/airports-near.json until the receiver moves.
+const NEAR_FILE = path.join(DATA_DIR, 'airports-near.json');
+let nearBusy = null;
+async function nearbyAirports() {
+  if (!rx) return [];
+  const key = `${rx.lat.toFixed(2)},${rx.lon.toFixed(2)}`;
+  const c = readJson(NEAR_FILE, null);
+  if (c?.key === key) return c.list;
+  nearBusy ||= (async () => {
+    const all = [];
+    await eachAirportRow((row) => {
+      if (!/^(large|medium)_airport$/.test(row.type) || row.scheduled_service !== 'yes') return;
+      const lat = Number(row.latitude_deg), lon = Number(row.longitude_deg);
+      const d = dist(rx.lat, rx.lon, lat, lon);
+      if (d <= 300) all.push({ ...airportOfRow(row), type: row.type.replace('_airport', ''), city: row.municipality || '', d: Math.round(d) });
+    });
+    const list = all.sort((a, b) => a.d - b.d).slice(0, 10);
+    writeJson(NEAR_FILE, { key, list });
+    return list;
+  })().finally(() => (nearBusy = null));
+  return nearBusy;
 }
 
 // Accepts a partial settings object from the card; ignores unknown keys and bad values.
@@ -821,6 +883,357 @@ async function arrivalLanded(hex, st, quiet) {
   });
 }
 
+// ---- airport log -------------------------------------------------------------
+// Every arrival at and departure from the home airport that this receiver sees: flights whose route (adsb.im / adsbdb)
+// starts or ends there (or stops there), and anything seen landing on or taking off from its runways. One JSON line per
+// movement in data/airport-<ICAO>.jsonl, so each airport keeps its own history. A movement is
+//   {t, dir: arr|dep, how, cs, fn, al, aln, hex, reg, type, icaoType, rwy, other: {iata, icao, name, location, country}}
+// with `how` saying how sure its time is: landed / takeoff (seen on the runway), final (lost from view low on final),
+// climb (first seen climbing out over the field), seen (only seen in the air: time estimated from distance and speed).
+// /api/airport/stats and /api/airport/schedule work out the numbers, and the regular flights, from it.
+let moves = [], movesIcao = null;
+const movesFile = (icao) => path.join(DATA_DIR, `airport-${icao}.jsonl`);
+function loadMoves(icao) {
+  movesIcao = icao;
+  moves = [];
+  try {
+    for (const l of fs.readFileSync(movesFile(icao), 'utf8').split('\n')) {
+      if (!l) continue;
+      try {
+        moves.push(JSON.parse(l));
+      } catch (e) {}
+    }
+  } catch (e) {}
+  moves.sort((a, b) => a.t - b.t);
+  log(`airport log: ${icao}, ${moves.length} movements`);
+}
+function addMove(m) {
+  if (movesIcao !== settings.airport?.icao) return;
+  let i = moves.length;
+  while (i > 0 && moves[i - 1].t > m.t) i--;
+  moves.splice(i, 0, m);
+  fs.appendFileSync(movesFile(movesIcao), JSON.stringify(m) + '\n');
+}
+
+// Lookups for a movement's airline / flight number (adsbdb by callsign) and aircraft (adsbdb by address), cached.
+const csInfo = new Map(), hexInfo = new Map();
+const AIRLINES_FILE = path.join(DATA_DIR, 'airlines.json');
+const airlineNames = readJson(AIRLINES_FILE, {}); // ICAO code -> {name, iata}, for callsigns adsbdb has no route for
+async function flightInfo(cs) {
+  const c = csInfo.get(cs);
+  if (c && Date.now() - c.t < 12 * 3600_000) return c.v;
+  let v = null;
+  try {
+    const r = await fetchT(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(cs)}`, {}, 6000);
+    if (r.ok) {
+      const fr = (await r.json())?.response?.flightroute;
+      if (fr) v = { fn: fr.callsign_iata || '', name: fr.airline?.name || '', iata: fr.airline?.iata || '' };
+    } else if (r.status !== 404) return null;
+  } catch (e) {
+    return null;
+  }
+  csInfo.set(cs, { t: Date.now(), v });
+  const al = cs.slice(0, 3);
+  if (v?.name && airlineNames[al]?.name !== v.name) {
+    airlineNames[al] = { name: v.name, iata: v.iata };
+    writeJson(AIRLINES_FILE, airlineNames);
+  }
+  return v;
+}
+async function aircraftInfo(hex) {
+  if (hexInfo.has(hex)) return hexInfo.get(hex);
+  const rec = DB.mil.get(hex) || DB.heli.get(hex);
+  let v = rec ? { type: rec.desc || rec.type, icaoType: rec.type, reg: rec.reg, owner: rec.owner } : null;
+  if (!v) {
+    try {
+      const x = (await getJson(`https://api.adsbdb.com/v0/aircraft/${hex}`, {}, 6000))?.response?.aircraft;
+      if (x) v = { type: `${x.manufacturer || ''} ${x.type || ''}`.trim(), icaoType: x.icao_type || '', reg: x.registration || '', owner: x.registered_owner || '' };
+    } catch (e) {
+      return {}; // not cached: tried again next time
+    }
+  }
+  hexInfo.set(hex, v || {});
+  if (hexInfo.size > 5000) hexInfo.delete(hexInfo.keys().next().value);
+  return v || {};
+}
+
+const AIRLINE_CS = /^([A-Z]{3})(\d[0-9A-Z]{0,4})$/;
+const tracks = new Map(); // hex -> the aircraft's movement in progress
+const tracked = new Map(); // hex+callsign -> when it was logged (not logged twice while it flies off)
+const apIndex = (r, ap) => (r ? r.airports.findIndex((x) => (x.icao && x.icao === ap.icao) || (ap.iata && x.iata === ap.iata)) : -1);
+const routeFor = (cs) => {
+  const c = cs && routes.get(cs);
+  return c?.r?.plausible ? c.r : null;
+};
+// Runway it's lined up with, taking off: the runway end it's tracking along (within 25°), nearest its centreline.
+function rwyFor(a) {
+  if (a.track === undefined) return '';
+  let best = null;
+  for (const r of runways) {
+    if (Math.abs(((a.track - r.hdg + 540) % 360) - 180) > 25) continue;
+    const d = dist(r.lat, r.lon, a.lat, a.lon), off = ((((bearing(r.lat, r.lon, a.lat, a.lon) - r.hdg + 540) % 360) - 180) * RAD);
+    const cross = Math.abs(d * Math.sin(off));
+    if (!best || cross < best.cross) best = { id: r.id, cross };
+  }
+  return best && best.cross < 2 ? best.id : '';
+}
+
+function trackMovements(d) {
+  const ap = settings.airport;
+  if (!ap) return;
+  if (movesIcao !== ap.icao) {
+    tracks.clear();
+    loadMoves(ap.icao);
+  }
+  const now = Date.now();
+  for (const a of d.aircraft) {
+    if (a.lat === undefined || a.seen_pos > 30) continue;
+    const cs = callsign(a), gnd = a.alt_baro === 'ground';
+    const alt = typeof a.alt_baro === 'number' ? a.alt_baro + (Number.isFinite(a.nav_qnh) ? (a.nav_qnh - 1013.25) * 27 : 0) : null;
+    const agl = gnd ? 0 : alt === null ? null : alt - ap.elev;
+    const dd = dist(ap.lat, ap.lon, a.lat, a.lon), vr = vrate(a);
+    let tr = tracks.get(a.hex);
+    if (tr && cs && tr.cs && cs !== tr.cs) {
+      finishTrack(tr);
+      tr = null;
+    }
+    const r = routeFor(cs || tr?.cs), idx = apIndex(r, ap);
+    const near = dd <= 8 && (gnd || (agl !== null && agl < 4000));
+    if (!tr) {
+      if (!near && (idx < 0 || tracked.has(a.hex + cs))) continue;
+      tr = { hex: a.hex, cs, first: now, d0: dd, minD: dd, minT: now, gsMin: a.gs };
+      // First seen low and climbing out right over the field: it has just taken off out of the receiver's sight.
+      if (!gnd && agl !== null && agl < 1500 && dd <= 4 && vr > 300) tr.off = { t: now, est: true, rwy: rwyFor(a) };
+      tracks.set(a.hex, tr);
+    }
+    if (cs) tr.cs = cs;
+    if (r && idx >= 0) tr.route = r;
+    Object.assign(tr, { last: now, d: dd, agl, vr });
+    if (dd < tr.minD) Object.assign(tr, { minD: dd, minT: now, gsMin: a.gs });
+    if (gnd && dd <= 5) tr.ground = true;
+    if (!gnd) tr.air = true;
+    if (tr.ground && !tr.off && !tr.on && !gnd && agl !== null && dd <= 6) tr.off = { t: now, rwy: rwyFor(a) }; // took off
+    if (!gnd && !tr.off && !tr.rwy) {
+      const f = onFinal(a);
+      if (f) tr.rwy = f.r.id;
+    }
+    // Landed: airborne before, now on the ground at the airport or just above its runways and not climbing.
+    if (tr.air && !tr.off && ((gnd && dd <= 5) || (agl !== null && agl <= 300 && dd <= 4 && vr <= 0))) {
+      tr.on = { t: now };
+      finishTrack(tr);
+      // A fresh track on the ground: if it takes off again (a through flight, or a circuit), that's a departure.
+      tracks.set(a.hex, { hex: a.hex, cs, first: now, d0: dd, minD: dd, minT: now, last: now, d: dd, agl, vr, ground: gnd });
+    }
+  }
+  for (const [hex, tr] of tracks) {
+    // Out of sight for 10 minutes, or a departure well on its way (seen taking off, or flying away on a route from here).
+    if (now - tr.last > 600_000 || ((tr.off || apIndex(tr.route, ap) === 0) && tr.d > 40 && tr.d > tr.d0 + 5)) finishTrack(tr);
+  }
+  for (const [k, t] of tracked) if (now - t > 4 * 3600_000) tracked.delete(k);
+}
+
+function finishTrack(tr) {
+  tracks.delete(tr.hex);
+  const ap = settings.airport, r = tr.route, idx = apIndex(r, ap);
+  let dir = tr.on ? 'arr' : tr.off ? 'dep' : null;
+  if (!dir) {
+    if (!tr.air || idx < 0) return; // only seen on the ground, or not going to or from here
+    if (idx === 0) dir = 'dep';
+    else if (idx === r.airports.length - 1) dir = 'arr';
+    else dir = tr.d > tr.d0 ? 'dep' : 'arr'; // a stop on the way: arriving if it was closing in
+    // Lost from view low on short final: landed out of the receiver's sight.
+    if (dir === 'arr' && tr.d <= 10 && tr.agl !== null && tr.agl < 2500 && tr.vr <= 0) tr.on = { t: tr.last, est: true };
+  }
+  tracked.set(tr.hex + (tr.cs || ''), Date.now());
+  const toField = tr.gsMin > 60 ? (tr.minD / tr.gsMin) * 3600_000 : 0;
+  const ev = dir === 'arr' ? tr.on : tr.off;
+  const t = ev ? ev.t : dir === 'arr' ? tr.minT + toField : tr.minT - toField;
+  const how = ev ? (dir === 'arr' ? (ev.est ? 'final' : 'landed') : ev.est ? 'climb' : 'takeoff') : 'seen';
+  const o = idx >= 0 ? r.airports[dir === 'arr' ? idx - 1 : idx + 1] : null;
+  const m = { t: Math.round(t), dir, how, cs: tr.cs || '', hex: tr.hex, rwy: dir === 'arr' ? tr.rwy || '' : tr.off?.rwy || '',
+    other: o ? { iata: o.iata || '', icao: o.icao || '', name: o.name || '', location: o.location || '', country: o.country || '' } : null };
+  enrichMove(m).catch(() => {}).finally(() => addMove(m));
+}
+async function enrichMove(m) {
+  const al = AIRLINE_CS.exec(m.cs);
+  const [fi, ac] = await Promise.all([al ? flightInfo(m.cs) : null, aircraftInfo(m.hex)]);
+  if (al) {
+    m.al = al[1];
+    m.aln = fi?.name || airlineNames[al[1]]?.name || '';
+    m.fn = fi?.fn || (airlineNames[al[1]]?.iata ? airlineNames[al[1]].iata + al[2] : '');
+  }
+  Object.assign(m, { reg: ac.reg || '', type: ac.type || '', icaoType: ac.icaoType || '' });
+  if (!al && ac.owner) m.owner = ac.owner;
+}
+
+// ---- airport stats ----
+// Periods in this machine's local time (set TZ in .env to the airport's time zone): an hour in 5-minute slots, a day in
+// hours, a month in days, a year in months.
+function periodOf(period, at) {
+  const d = new Date(at);
+  if (period === 'hour') {
+    const from = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime();
+    return { from, to: from + 3600_000, slots: Array.from({ length: 12 }, (_, i) => from + i * 300_000), prev: from - 3600_000, next: from + 3600_000 };
+  }
+  if (period === 'month') {
+    const from = new Date(d.getFullYear(), d.getMonth(), 1), n = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+    return { from: from.getTime(), to: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime(), slots: Array.from({ length: n }, (_, i) => new Date(d.getFullYear(), d.getMonth(), i + 1).getTime()),
+      prev: new Date(d.getFullYear(), d.getMonth() - 1, 1).getTime(), next: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() };
+  }
+  if (period === 'year') {
+    return { from: new Date(d.getFullYear(), 0, 1).getTime(), to: new Date(d.getFullYear() + 1, 0, 1).getTime(), slots: Array.from({ length: 12 }, (_, i) => new Date(d.getFullYear(), i, 1).getTime()),
+      prev: new Date(d.getFullYear() - 1, 0, 1).getTime(), next: new Date(d.getFullYear() + 1, 0, 1).getTime() };
+  }
+  const from = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  return { from: from.getTime(), to: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime(), slots: Array.from({ length: 24 }, (_, i) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), i).getTime()),
+    prev: new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1).getTime(), next: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime() };
+}
+const firstAt = (from) => {
+  let lo = 0, hi = moves.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (moves[mid].t < from) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
+// Filters: `al` an airline ICAO code ("-" = no airline: private, charter, other), `dir` arr|dep, `q` text matched
+// against flight number, callsign, registration, type and the other airport (code, name, city).
+function moveFilter({ al, dir, q }) {
+  const qs = String(q || '').trim().toUpperCase();
+  return (m) => {
+    if (al && (al === '-' ? m.al : m.al !== al)) return false;
+    if (dir && m.dir !== dir) return false;
+    if (!qs) return true;
+    const o = m.other || {};
+    return [m.fn, m.cs, m.reg, m.icaoType, m.type, m.aln, o.iata, o.icao, o.name, o.location].some((v) => v && String(v).toUpperCase().includes(qs));
+  };
+}
+function airportStats(period, at, filter = {}) {
+  if (!['hour', 'day', 'month', 'year'].includes(period)) period = 'day';
+  const now = Date.now(), P = periodOf(period, Number.isFinite(at) ? Math.min(at, now) : now);
+  const slots = P.slots.map((t) => ({ t, arr: 0, dep: 0 }));
+  const airlines = new Map(), others = new Map(), types = new Map(), flights = new Map(), list = [];
+  const tot = { arr: 0, dep: 0, seen: 0, other: 0 };
+  const keep = moveFilter(filter);
+  for (let i = firstAt(P.from); i < moves.length && moves[i].t < P.to; i++) {
+    const m = moves[i];
+    if (!keep(m)) continue;
+    const fk = m.cs || m.hex;
+    const f = flights.get(fk) || { cs: m.cs, fn: m.fn || '', al: m.al || '', aln: m.aln || '', reg: m.al ? '' : m.reg || '', arr: 0, dep: 0, others: new Set(), last: 0 };
+    f[m.dir]++;
+    if (m.other) f.others.add(m.other.iata || m.other.icao);
+    f.last = m.t;
+    flights.set(fk, f);
+    let s = slots.length - 1;
+    while (s > 0 && slots[s].t > m.t) s--;
+    slots[s][m.dir]++;
+    tot[m.dir]++;
+    if (m.how === 'seen') tot.seen++;
+    const ak = m.al || '';
+    const a = airlines.get(ak) || { code: ak, name: m.al ? m.aln || airlineNames[m.al]?.name || m.al : 'Private, charter and other', arr: 0, dep: 0 };
+    a[m.dir]++;
+    airlines.set(ak, a);
+    if (!m.al) tot.other++;
+    if (m.other) {
+      const ok = m.other.iata || m.other.icao;
+      const o = others.get(ok) || { code: ok, icao: m.other.icao, name: m.other.name, location: m.other.location, country: m.other.country, arr: 0, dep: 0 };
+      o[m.dir]++;
+      others.set(ok, o);
+    }
+    if (m.icaoType || m.type) {
+      const tk = m.icaoType || m.type;
+      const ty = types.get(tk) || { code: tk, name: m.type || tk, n: 0 };
+      ty.n++;
+      types.set(tk, ty);
+    }
+    list.push(m);
+  }
+  const by = (x) => -(x.arr + x.dep);
+  const busiest = slots.reduce((b, s) => (s.arr + s.dep > (b ? b.arr + b.dep : 0) ? s : b), null);
+  // In progress right now: flights with a route to or from here, in view.
+  const active = [];
+  for (const tr of tracks.values()) {
+    const ap = settings.airport, idx = apIndex(tr.route, ap);
+    if (idx < 0 && !tr.ground) continue;
+    const r = tr.route, o = idx >= 0 ? r.airports[idx === 0 ? 1 : idx - 1] : null;
+    const dir = tr.off ? 'dep' : idx === 0 ? 'dep' : idx > 0 && idx === r.airports.length - 1 ? 'arr' : tr.ground && !tr.air ? 'dep' : 'arr';
+    active.push({ cs: tr.cs, hex: tr.hex, dir, d: Math.round(tr.d * 10) / 10, agl: tr.agl, other: o ? { iata: o.iata, icao: o.icao, name: o.name, location: o.location } : null, ground: !!tr.ground && !tr.air });
+  }
+  return {
+    airport: settings.airport, period, from: P.from, to: P.to, prev: moves.length && moves[0].t < P.from ? P.prev : null, next: P.next > now ? null : P.next,
+    since: moves[0]?.t || null, count: moves.length, totals: tot, slots, busiest: busiest && busiest.arr + busiest.dep ? busiest : null,
+    airlines: [...airlines.values()].sort((a, b) => by(a) - by(b)), others: [...others.values()].sort((a, b) => by(a) - by(b)).slice(0, 40),
+    flights: [...flights.values()].sort((a, b) => by(a) - by(b) || b.last - a.last).slice(0, 200).map((f) => ({ ...f, others: [...f.others] })),
+    types: [...types.values()].sort((a, b) => b.n - a.n).slice(0, 15), list: list.reverse().slice(0, 500), active: active.sort((a, b) => a.d - b.d),
+  };
+}
+
+// Regular flights: each airline callsign's arrivals or departures over the last `days` days, grouped. Regular when seen
+// on 3 or more days at much the same time of day (within ±40 min on average); its days of the week are those it flew
+// on at least half the weeks it was being logged.
+function airportSchedule(days = 56, filter = {}) {
+  const now = Date.now(), since = now - days * 86400_000, groups = new Map(), keep = moveFilter(filter);
+  for (let i = firstAt(since); i < moves.length; i++) {
+    const m = moves[i];
+    if (!m.al || !keep(m)) continue;
+    const k = m.dir + m.cs;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(m);
+  }
+  const dayStart = (t) => {
+    const d = new Date(t);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const today = dayStart(now), out = [];
+  for (const list of groups.values()) {
+    const byDay = new Map();
+    for (const m of list) byDay.set(dayStart(m.t), m); // one per day (the last)
+    if (byDay.size < 2) continue;
+    const ms = [...byDay.values()];
+    // Time of day as an angle, so 23:50 and 00:10 average to midnight.
+    const mins = ms.map((m) => {
+      const d = new Date(m.t);
+      return d.getHours() * 60 + d.getMinutes();
+    });
+    const ang = mins.map((x) => (x / 1440) * 2 * Math.PI);
+    const mean = ((Math.atan2(ang.reduce((s, a) => s + Math.sin(a), 0), ang.reduce((s, a) => s + Math.cos(a), 0)) / (2 * Math.PI)) * 1440 + 1440) % 1440;
+    const spread = mins.reduce((s, x) => s + Math.min(Math.abs(x - mean), 1440 - Math.abs(x - mean)), 0) / mins.length;
+    // Weekdays: how often it flew on each, out of how many of that weekday it could have (since first seen).
+    const first = Math.max(dayStart(ms[0].t), dayStart(since)), flew = Array(7).fill(0), could = Array(7).fill(0);
+    for (const t of byDay.keys()) flew[new Date(t).getDay()]++;
+    for (let t = first; t <= today; t = dayStart(t + 36 * 3600_000)) could[new Date(t).getDay()]++;
+    const wd = flew.map((n, i) => n > 0 && n >= Math.max(1, could[i] * 0.5));
+    const expected = could.reduce((s, n, i) => s + (wd[i] ? n : 0), 0);
+    const regular = byDay.size >= 3 && spread <= 40;
+    const top = (f) => {
+      const c = new Map();
+      for (const m of ms) {
+        const v = f(m);
+        if (v) c.set(v, (c.get(v) || 0) + 1);
+      }
+      return [...c.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    };
+    const last = ms[ms.length - 1], oKey = top((m) => m.other && (m.other.iata || m.other.icao));
+    const other = ms.find((m) => m.other && (m.other.iata || m.other.icao) === oKey)?.other || null;
+    // Next one expected: the next day on its pattern, at its usual time, from now.
+    let next = null;
+    if (regular) {
+      for (let k = 0; k < 8 && !next; k++) {
+        const d = new Date(today + k * 86400_000 + 3 * 3600_000);
+        const t = new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(mean / 60), Math.round(mean % 60)).getTime();
+        if (wd[d.getDay()] && t > now - 30 * 60000) next = t;
+      }
+    }
+    out.push({
+      dir: last.dir, cs: last.cs, fn: top((m) => m.fn) || last.fn || '', al: last.al, aln: last.aln || airlineNames[last.al]?.name || last.al,
+      other, time: Math.round(mean), spread: Math.round(spread), days: wd, flew, seen: byDay.size, expected,
+      rate: expected ? Math.min(1, byDay.size / expected) : 0, first: ms[0].t, last: last.t, type: top((m) => m.icaoType || m.type), regular, next,
+    });
+  }
+  return { airport: settings.airport, days, since: moves[0]?.t || null, flights: out.sort((a, b) => a.time - b.time) };
+}
+
 // ---- polling ---------------------------------------------------------------
 
 let last = null; // {now, messages}
@@ -845,6 +1258,11 @@ async function poll() {
     if (last && d.now <= last.now) return;
     if (!AGG) recordCoverage(d, d.now * 1000); // coverage is about your own receiver's range
     await checkAlerts(d);
+    try {
+      trackMovements(d);
+    } catch (e) {
+      log('airport log:', e.message);
+    }
     last = { now: d.now, messages: d.messages };
     lastOk = Date.now();
     lastErr = null;
@@ -1007,6 +1425,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, r.body, r.status);
     }
     // The owner's side: alert settings, watched flights, the alert history and test alerts.
+    // The Local Airport tab: everyone can look; only the owner can change the airport.
+    if (p === '/api/airport/stats' || p === '/api/airport/schedule') {
+      const q = url.searchParams, f = { al: q.get('al') || '', dir: q.get('dir') || '', q: q.get('q') || '' };
+      if (!settings.airport) return sendJson(res, { airport: null, error: 'no airport set' });
+      return sendJson(res, p.endsWith('stats') ? airportStats(q.get('period') || 'day', Number(q.get('at') || NaN), f)
+        : airportSchedule(Math.max(7, Math.min(365, Number(q.get('days')) || 56)), f));
+    }
+    if (p === '/api/airport/nearby') return sendJson(res, { airport: settings.airport, rx, nearby: await nearbyAirports().catch(() => []) });
+    if (p === '/api/airport/set' && req.method === 'POST') {
+      if (!AUTH.isAdmin(req)) return sendJson(res, { error: 'sign in to change the airport' }, 401);
+      const r = await setAirport((await body(req)).code);
+      return sendJson(res, r.body, r.status);
+    }
     if (/^\/api\/(settings|watch|alerts|test-alert)$/.test(p) && !AUTH.isAdmin(req)) return sendJson(res, { error: 'sign in to change alerts' }, 401);
     if (p === '/api/settings' && req.method === 'GET') return sendJson(res, settings);
     if (p === '/api/settings' && (req.method === 'PUT' || req.method === 'POST')) return sendJson(res, await updateSettings(await body(req)));
@@ -1047,7 +1478,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && /^\/(web|dist)\/[\w.-]+$/.test(p)) return sendFile(res, path.join(__dirname, p));
     if (req.method === 'GET' && p === '/card-config.json') return sendJson(res, { ...(CESIUM_TOKEN ? { cesium_token: CESIUM_TOKEN } : {}), ...(SDR ? { sdr: SDR } : {}), ...readJson(path.join(DATA_DIR, 'card.json'), {}) });
     if (p === '/api') {
-      return sendJson(res, { service: 'adsb-monitor', endpoints: ['/api/status', '/api/coverage', '/api/settings', '/api/watch', '/api/alerts', '/api/routes', '/api/classes', '/api/test-alert', '/api/auth', '/api/login', SKYAWARE, '/status.json'] });
+      return sendJson(res, { service: 'adsb-monitor', endpoints: ['/api/status', '/api/coverage', '/api/settings', '/api/watch', '/api/alerts', '/api/routes', '/api/classes', '/api/test-alert', '/api/airport/stats', '/api/airport/schedule', '/api/airport/nearby', '/api/airport/set', '/api/auth', '/api/login', SKYAWARE, '/status.json'] });
     }
     sendJson(res, { error: 'not found' }, 404);
   } catch (e) {

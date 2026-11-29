@@ -1,6 +1,6 @@
 // SkyAware card for Home Assistant (custom:skyaware-card). See README.md.
 // Live aircraft from the PiAware/SkyAware receiver (dump1090-fa's data/aircraft.json, which has CORS open) as a card
-// with four tabs: a map (range rings, trails, altitude colours, like SkyAware's), a sortable aircraft list, the
+// with tabs: a map (range rings, trails, altitude colours, like SkyAware's), a sortable aircraft list, the
 // selected flight's status (route, progress, ETA, aircraft, live data) and the original SkyAware page.
 // Routes from adsb-monitor's /api/routes (adsb.im, position-checked) or else adsbdb.com (checked here against the
 // plane's position); airline and aircraft details from adsbdb.com, photos from adsbdb or Planespotters. All are free, keyless and CORS-enabled.
@@ -46,7 +46,7 @@ const LANDMARKS = [
 const NM = 3440.065; // earth radius, nm
 const RAD = Math.PI / 180;
 const TABS = [["map", "Map", "mdi:map"], ["list", "Aircraft", "mdi:format-list-bulleted"], ["flight", "Flight", "mdi:airplane"],
-  ["cockpit", "Cockpit", "mdi:airplane-takeoff"], ["coverage", "Coverage", "mdi:radar"], ["alerts", "Alerts", "mdi:bell-ring-outline"], ["skyaware", "SkyAware", "mdi:web"]];
+  ["cockpit", "Cockpit", "mdi:airplane-takeoff"], ["airport", "Local Airport", "mdi:airport"], ["coverage", "Coverage", "mdi:radar"], ["alerts", "Alerts", "mdi:bell-ring-outline"], ["skyaware", "SkyAware", "mdi:web"]];
 // Coverage altitude bands (as adsb-monitor records them), coloured like the map's altitude scale.
 const BANDS = [["high", "Above 25,000 ft", 35000], ["mid", "10,000–25,000 ft", 15000], ["low", "Below 10,000 ft", 1500]];
 const RANGES = [["1", "Today"], ["7", "7 days"], ["30", "30 days"], ["all", "All time"]];
@@ -298,6 +298,11 @@ class SkyAwareCard extends HTMLElement {
     };
     this._tab = get("tab", "map");
     if (this._tab === "cockpit") this._tab = "map"; // Cesium only loads when asked for
+    this._apPeriod = get("apperiod", "day"); // Local Airport tab: hour | day | month | year
+    this._apView = get("apview", "stats"); // stats | schedule
+    this._apSort = get("apsort", "time"); // schedule order: time | count
+    this._apAt = null; // the period shown (null = now)
+    this._apF = { al: "", dir: "", q: "" }; // filters
     this._labels = get("labels", "1") === "1";
     this._sat = get("sat", "1") === "1"; // satellite basemap (the default; the button switches to the gray map, remembered)
     this._trailsAll = get("trails", "1") === "1";
@@ -987,6 +992,36 @@ class SkyAwareCard extends HTMLElement {
         .swq { width: 14px; height: 14px; border-radius: 4px; flex: none; }
         .bars svg { display: block; width: 100%; }
         .bars .b { fill: var(--primary-color); opacity: .8; } .bars .b:hover { opacity: 1; }
+
+        /* Local Airport */
+        #p-airport { --ap-arr: var(--primary-color); --ap-dep: #e8973a; }
+        .aphead { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+        .aprow, .apfilter { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+        .apnav { display: flex; gap: 6px; align-items: center; font-size: .88em; }
+        .apnav span { min-width: 150px; text-align: center; font-weight: 500; }
+        .apnav .btn[disabled] { opacity: .35; cursor: default; }
+        .apfilter input[type=search] { flex: 1; min-width: 180px; max-width: 320px; }
+        .apfilter input, .apfilter select, #ap-code { font: inherit; font-size: .85em; padding: 5px 9px; border-radius: 10px; border: 1px solid var(--divider-color);
+          background: var(--card-background-color, #fff); color: var(--primary-text-color); }
+        .apfilter .fpill2 { font-size: .8em; padding: 3px 9px; border-radius: 999px; background: color-mix(in srgb, var(--primary-color) 18%, transparent); }
+        .apscroll { overflow: auto; max-height: 360px; }
+        .apscroll table td.cl, .apscroll table tr.cl td { cursor: pointer; }
+        .apscroll table tr.cl:hover td { background: color-mix(in srgb, var(--primary-color) 10%, transparent); }
+        .apscroll tr.on td { background: color-mix(in srgb, var(--primary-color) 18%, transparent); }
+        .aplogo { width: 18px; height: 18px; object-fit: contain; border-radius: 3px; background: #fff; vertical-align: -4px; margin-right: 6px; }
+        .apshare { display: inline-block; height: 6px; border-radius: 3px; background: var(--primary-color); opacity: .7; vertical-align: 1px; }
+        .apdir { --mdc-icon-size: 18px; }
+        .apdir.arr { color: var(--ap-arr); } .apdir.dep { color: var(--ap-dep); }
+        .apkey { display: inline-flex; gap: 10px; margin-left: 10px; font-weight: 400; text-transform: none; letter-spacing: 0; }
+        .apkey i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
+        .apchart svg { display: block; width: 100%; }
+        .apchart .ax { fill: var(--secondary-text-color); font-size: 10px; } .apchart .grid { stroke: var(--divider-color); }
+        .apchart rect[data-ap] { cursor: pointer; } .apchart rect:hover { opacity: .8; }
+        .apdays { display: inline-flex; gap: 2px; } .apdays b { width: 15px; height: 15px; border-radius: 4px; font-size: .68em; display: inline-grid; place-items: center;
+          background: var(--divider-color); color: var(--secondary-text-color); font-weight: 600; }
+        .apdays b.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+        .est { color: var(--secondary-text-color); }
+        .apal { margin-top: 10px; } .apal h4 { display: flex; align-items: center; gap: 6px; }
         .arow { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--divider-color); flex-wrap: wrap; font-size: .9em; }
         .arow:last-child { border-bottom: none; }
         .arow .grow { flex: 1; min-width: 180px; }
@@ -1054,6 +1089,8 @@ class SkyAwareCard extends HTMLElement {
         <div class="pane" id="p-flight"><div id="flight"></div></div>
 
         <div class="pane" id="p-cockpit"><div id="cockpit"></div></div>
+
+        <div class="pane" id="p-airport"><div id="apctl"></div><div id="ap"></div></div>
 
         <div class="pane" id="p-coverage"><div id="cov"></div></div>
 
@@ -1127,6 +1164,7 @@ class SkyAwareCard extends HTMLElement {
       if (e.key === "Enter" && e.target.id === "watch-in") this.$("watch-add").click();
       if (e.key === "Enter" && e.target.id === "login-pw") this._signIn(e.target.value);
     });
+    this._initAirportInput();
     this.$("cfilter").addEventListener("click", (e) => {
       const b = e.target.closest("button[data-c]");
       if (!b) return;
@@ -1218,6 +1256,14 @@ class SkyAwareCard extends HTMLElement {
     if (t === "alerts") {
       this._renderAlerts(true);
       this._loadMonitor();
+    }
+    if (t === "airport") {
+      this._renderAirport();
+      this._loadAirportTab();
+      if (!this._apTimer) this._apTimer = setInterval(() => {
+        if (!this.isConnected || this._tab !== "airport") return void ((this._apTimer = clearInterval(this._apTimer)));
+        if (document.visibilityState === "visible") this._loadAirportTab();
+      }, 60000);
     }
     this._renderAll();
   }
@@ -2132,6 +2178,298 @@ class SkyAwareCard extends HTMLElement {
     });
     g += `<text class="ax" x="${pad.l}" y="${H - 4}">${esc(items[0].l)}</text><text class="ax" x="${W - pad.r}" y="${H - 4}" text-anchor="end">${esc(items[items.length - 1].l)}</text>`;
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" class="ch">${g}</svg>`;
+  }
+
+
+  // ---- Local Airport ---------------------------------------------------------------------------
+  // Arrivals and departures at the home airport, logged by adsb-monitor (data/airport-<ICAO>.jsonl): per hour, day,
+  // month or year, by airline, flight, route and type, filterable; and the regular schedule worked out from the log.
+
+  _initAirportInput() {
+    const pane = this.$("p-airport");
+    pane.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-ap]");
+      if (!b || b.disabled) return;
+      const k = b.dataset.ap, v = b.dataset.v ?? "";
+      if (k === "period") {
+        Object.assign(this, { _apView: "stats", _apPeriod: v, _apAt: null });
+        this._save("apperiod", v);
+        this._save("apview", "stats");
+      } else if (k === "sched") {
+        this._apView = "schedule";
+        this._save("apview", "schedule");
+      } else if (k === "nav") this._apAt = v === "now" ? null : Number(v);
+      else if (k === "drill") {
+        const per = { year: "month", month: "day", day: "hour" }[this._apPeriod];
+        if (!per) return;
+        this._apPeriod = per;
+        this._save("apperiod", per);
+        this._apAt = Number(v);
+      } else if (k === "al") this._apF.al = this._apF.al === v ? "" : v;
+      else if (k === "dir") this._apF.dir = v;
+      else if (k === "q") this._apF.q = this._apF.q === v ? "" : v;
+      else if (k === "clear") this._apF = { al: "", dir: "", q: "" };
+      else if (k === "sort") {
+        this._apSort = v;
+        this._save("apsort", v);
+        return this._renderAirport(true);
+      } else if (k === "occ") {
+        this._apOcc = !this._apOcc;
+        return this._renderAirport(true);
+      } else if (k === "pick") {
+        this._apPick = !this._apPick;
+        if (this._apPick && !this._apNear) this._loadNearby();
+        return this._renderAirport(true);
+      } else if (k === "set") return this._setAirport(v || this.$("ap-code")?.value);
+      else return;
+      this._loadAirportTab(true);
+    });
+    let tq;
+    pane.addEventListener("input", (e) => {
+      if (e.target.id !== "ap-q") return;
+      clearTimeout(tq);
+      tq = setTimeout(() => {
+        this._apF.q = e.target.value.trim();
+        this._loadAirportTab();
+      }, 350);
+    });
+    pane.addEventListener("change", (e) => {
+      if (e.target.id !== "ap-al") return;
+      this._apF.al = e.target.value;
+      this._loadAirportTab(true);
+    });
+    pane.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.id === "ap-code") this._setAirport(e.target.value);
+    });
+  }
+
+  async _loadAirportTab(rerender) {
+    if (!this._config.monitor.length) {
+      this._apErr = "The Local Airport tab needs adsb-monitor, which logs the airport's traffic around the clock (set monitor in the card's configuration).";
+      return this._renderAirport(true);
+    }
+    if (rerender) this._renderAirport(true);
+    const f = this._apF, qs = new URLSearchParams(), seq = (this._apSeq = (this._apSeq || 0) + 1);
+    for (const k of ["al", "dir", "q"]) if (f[k]) qs.set(k, f[k]);
+    try {
+      if (!this._auth) await this._loadAuth().catch(() => {});
+      if (this._apView === "schedule") {
+        qs.set("days", "56");
+        const d = await this._mon("/api/airport/schedule?" + qs);
+        if (seq !== this._apSeq) return;
+        this._apSched = d;
+      } else {
+        qs.set("period", this._apPeriod);
+        if (this._apAt) qs.set("at", this._apAt);
+        const d = await this._mon("/api/airport/stats?" + qs);
+        if (seq !== this._apSeq) return;
+        this._apData = d;
+        if (!f.al && !f.q && !f.dir && d.airlines?.length) this._apAlList = d.airlines;
+      }
+      this._apErr = null;
+    } catch (e) {
+      if (seq !== this._apSeq) return;
+      this._apErr = /HTTP 404/.test(e.message) ? "This adsb-monitor doesn't log airport traffic yet: update it to 1.17 or later." : `Can't reach adsb-monitor (${e.message || e}).`;
+    }
+    this._renderAirport();
+  }
+
+  async _loadNearby() {
+    try {
+      this._apNear = (await this._mon("/api/airport/nearby"))?.nearby || [];
+    } catch (e) {
+      this._apNear = [];
+    }
+    this._renderAirport(true);
+  }
+
+  async _setAirport(code) {
+    code = String(code || "").trim().toUpperCase();
+    if (!code) return;
+    this._apMsg = `Looking up ${code}…`;
+    this._renderAirport(true);
+    try {
+      await this._mon("/api/airport/set", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
+      Object.assign(this, { _apMsg: "", _apPick: false, _apAt: null, _apF: { al: "", dir: "", q: "" }, _apAlList: null, _apSched: null });
+      this._loadMonitor(); // landing alerts follow the airport
+    } catch (e) {
+      this._apMsg = /404/.test(e.message) ? `No airport ${code} in OurAirports` : /401/.test(e.message) ? "Sign in on the Alerts tab to change the airport" : e.message;
+    }
+    this._loadAirportTab(true);
+  }
+
+  _renderAirport(force) {
+    if (!this._built || this._tab !== "airport") return;
+    const ctl = this.$("apctl"), box = this.$("ap");
+    const sched = this._apView === "schedule", d = sched ? this._apSched : this._apData;
+    const ap = d?.airport ?? this._apData?.airport ?? this._apSched?.airport;
+    const admin = !this._auth || this._auth.admin;
+    const typing = ctl.contains(this.shadowRoot.activeElement) && /^(INPUT|SELECT)$/.test(this.shadowRoot.activeElement.tagName);
+    if (force || !typing) ctl.innerHTML = this._apControls(ap, admin, d);
+    if (this._apErr) return void (box.innerHTML = `<div class="empty">${esc(this._apErr)}</div>`);
+    if (!d) return void (box.innerHTML = `<div class="empty">Loading…</div>`);
+    if (!ap) return void (box.innerHTML = `<div class="empty">No local airport yet. ${admin ? "Choose the one nearest your receiver above." : "Whoever runs this receiver can choose one."}</div>`);
+    box.innerHTML = sched ? this._apScheduleHtml(d) : this._apStatsHtml(d);
+    if (!sched) this._apChart(this.$("ap-chart"), d);
+  }
+
+  _apLabel(d) {
+    const f = new Date(d.from), thisYear = f.getFullYear() === new Date().getFullYear();
+    if (d.period === "hour") return `${f.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}, ${hhmm(d.from)}–${hhmm(d.to)}`;
+    if (d.period === "month") return f.toLocaleDateString([], { month: "long", year: "numeric" });
+    if (d.period === "year") return String(f.getFullYear());
+    return f.toLocaleDateString([], { weekday: "long", month: "short", day: "numeric", ...(thisYear ? {} : { year: "numeric" }) });
+  }
+
+  _apControls(ap, admin, d) {
+    const sched = this._apView === "schedule", F = this._apF, st = this._apData;
+    const since = st?.since ?? this._apSched?.since, count = st?.count;
+    let h = `<div class="panel aphead"><ha-icon icon="mdi:airport" style="color:var(--primary-color);--mdc-icon-size:28px"></ha-icon>
+      <div style="flex:1;min-width:200px"><div style="font-size:1.05em">${ap ? `<b>${esc(ap.iata || ap.icao)}</b> · ${esc(ap.name)}` : "No local airport chosen"}</div>
+        <div class="muted" style="font-size:.8em">${ap ? `${esc(ap.icao)} · ${since ? `logging since ${esc(new Date(since).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }))}${count !== undefined ? ` · ${num(count)} movements` : ""}` : "nothing logged yet: arrivals and departures appear here as the receiver sees them"}` : ""}</div></div>
+      ${admin ? `<button class="btn" data-ap="pick"><ha-icon icon="mdi:swap-horizontal"></ha-icon>${ap ? "Change airport" : "Choose airport"}</button>` : ""}</div>`;
+    if (this._apPick && admin) {
+      h += `<div class="panel" style="margin-top:8px"><h4>Airports with airline service nearest your receiver</h4>
+        <div class="fchips">${this._apNear ? this._apNear.map((x) => `<button data-ap="set" data-v="${esc(x.icao)}" title="${esc(x.icao)} · ${esc(x.name)}${x.city ? ", " + esc(x.city) : ""}"><b>${esc(x.iata || x.icao)}</b> ${esc(x.city || x.name)} <span class="n">${num(x.d)} nm</span></button>`).join("") || `<span class="muted" style="font-size:.85em">None within 300 nm</span>` : `<span class="muted" style="font-size:.85em">Looking them up (a minute the first time)…</span>`}</div>
+        <div class="arow" style="border:none;margin-top:6px"><input type="text" id="ap-code" placeholder="or an ICAO / IATA code" maxlength="6" style="width:170px;text-transform:uppercase">
+          <button class="btn pri" data-ap="set"><ha-icon icon="mdi:check"></ha-icon>Use this airport</button>
+          <span class="muted" style="font-size:.8em">${esc(this._apMsg || "Landing alerts follow it too. Each airport keeps its own log.")}</span></div></div>`;
+    }
+    if (!ap) return h;
+    const nav = !sched && d?.from ? `<div class="apnav"><button class="btn" data-ap="nav" data-v="${d.prev ?? ""}" ${d.prev ? "" : "disabled"} title="Earlier">‹</button><span>${esc(this._apLabel(d))}</span>
+      <button class="btn" data-ap="nav" data-v="${d.next ?? ""}" ${d.next ? "" : "disabled"} title="Later">›</button>${this._apAt ? `<button class="btn" data-ap="nav" data-v="now">Now</button>` : ""}</div>` : "";
+    h += `<div class="aprow"><div class="chips">${[["hour", "Hour"], ["day", "Day"], ["month", "Month"], ["year", "Year"]].map(([k, l]) => `<button data-ap="period" data-v="${k}" class="${!sched && this._apPeriod === k ? "on" : ""}">${l}</button>`).join("")}
+      <button data-ap="sched" class="${sched ? "on" : ""}"><ha-icon icon="mdi:calendar-clock" style="--mdc-icon-size:15px;vertical-align:-3px"></ha-icon> Schedule</button></div>${nav}</div>`;
+    const als = this._apAlList || [];
+    h += `<div class="apfilter"><input type="search" id="ap-q" placeholder="Filter: flight, airline, airport, type, registration" value="${esc(F.q)}">
+      <select id="ap-al"><option value="">All airlines</option>${als.map((a) => `<option value="${esc(a.code || "-")}" ${F.al === (a.code || "-") ? "selected" : ""}>${esc(a.name)} (${num(a.arr + a.dep)})</option>`).join("")}
+        ${F.al && !als.some((a) => (a.code || "-") === F.al) ? `<option value="${esc(F.al)}" selected>${esc(F.al)}</option>` : ""}</select>
+      <div class="chips">${[["", "Both"], ["arr", "Arrivals"], ["dep", "Departures"]].map(([k, l]) => `<button data-ap="dir" data-v="${k}" class="${F.dir === k ? "on" : ""}">${l}</button>`).join("")}</div>
+      ${F.al || F.q || F.dir ? `<button class="btn" data-ap="clear"><ha-icon icon="mdi:filter-remove-outline"></ha-icon>Clear filters</button>` : ""}</div>`;
+    return h;
+  }
+
+  _apLogo(code) {
+    return code ? `<img class="aplogo" src="https://www.flightaware.com/images/airline_logos/90p/${esc(code)}.png" alt="" onerror="this.style.visibility='hidden'">` : `<ha-icon icon="mdi:airplane" style="--mdc-icon-size:18px;margin-right:6px;color:var(--secondary-text-color)"></ha-icon>`;
+  }
+
+  _apStatsHtml(d) {
+    const T = d.totals, n = T.arr + T.dep, P = d.period, F = this._apF;
+    const slotL = (t) => (P === "hour" || P === "day" ? hhmm(t) : P === "month" ? new Date(t).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }) : new Date(t).toLocaleDateString([], { month: "long" }));
+    const unit = { hour: "5 minutes", day: "hour", month: "day", year: "month" }[P];
+    const carriers = d.airlines.filter((a) => a.code);
+    const tile = (l, v, sub = "") => `<div class="tile"><div class="l">${l}</div><div class="v">${v}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
+    const tiles = `<div class="tiles" style="margin-top:10px">
+      ${tile(`<ha-icon class="apdir arr" icon="mdi:airplane-landing"></ha-icon> Arrivals`, num(T.arr))}
+      ${tile(`<ha-icon class="apdir dep" icon="mdi:airplane-takeoff"></ha-icon> Departures`, num(T.dep))}
+      ${tile("Movements", num(n), T.seen ? `${num(T.seen)} with estimated times` : "")}
+      ${tile("Airlines", num(carriers.length), T.other ? `+ ${num(T.other)} private / other` : "")}
+      ${tile("Busiest " + (P === "year" ? "month" : P === "month" ? "day" : P === "day" ? "hour" : "5 min"), d.busiest ? esc(slotL(d.busiest.t)) : "–", d.busiest ? `${num(d.busiest.arr + d.busiest.dep)} movements` : "")}
+      ${tile("Busiest airline", carriers[0] ? esc(carriers[0].name) : "–", carriers[0] ? `${num(carriers[0].arr + carriers[0].dep)} movements${n ? ` · ${Math.round(((carriers[0].arr + carriers[0].dep) / n) * 100)}%` : ""}` : "")}</div>`;
+    const chart = `<div class="panel" style="margin-top:10px"><h4 style="display:flex;flex-wrap:wrap;align-items:center">Movements per ${unit}<span class="apkey"><span><i style="background:var(--ap-arr)"></i>Arrivals</span><span><i style="background:var(--ap-dep)"></i>Departures</span></span>
+      ${P !== "hour" ? `<span class="muted" style="margin-left:auto;font-weight:400;text-transform:none;letter-spacing:0">tap a bar to zoom in</span>` : ""}</h4><div class="apchart" id="ap-chart"></div></div>`;
+    if (!n && !d.active?.length) {
+      const any = F.al || F.q || F.dir;
+      return tiles + chart + `<div class="empty">${any ? "Nothing matches these filters in this period." : d.count ? "No arrivals or departures logged in this period." : `Nothing logged yet. Each flight to or from ${esc(d.airport.iata || d.airport.icao)} that the receiver sees is logged when it lands, takes off or leaves view, so the first ones show up within the hour.`}</div>`;
+    }
+    const max = Math.max(1, ...d.airlines.map((a) => a.arr + a.dep));
+    const tbl = (head, rows) => `<div class="apscroll"><table><thead><tr>${head}</tr></thead><tbody>${rows || `<tr><td colspan="9" class="muted">None</td></tr>`}</tbody></table></div>`;
+    const airlines = `<div class="panel"><h4>Airlines, busiest first</h4>${tbl(`<th>Airline</th><th class="r">Arr</th><th class="r">Dep</th><th class="r">Total</th><th></th>`,
+      d.airlines.map((a) => `<tr class="cl ${F.al && F.al === (a.code || "-") ? "on" : ""}" data-ap="al" data-v="${esc(a.code || "-")}" title="Show only ${esc(a.name)}"><td>${this._apLogo(a.code)}${esc(a.name)}${a.code ? ` <span class="muted">${esc(a.code)}</span>` : ""}</td>
+        <td class="r">${num(a.arr)}</td><td class="r">${num(a.dep)}</td><td class="r"><b>${num(a.arr + a.dep)}</b></td><td style="width:70px"><span class="apshare" style="width:${Math.max(2, ((a.arr + a.dep) / max) * 64).toFixed(0)}px"></span></td></tr>`).join(""))}</div>`;
+    const flights = `<div class="panel"><h4>Flights, most frequent first</h4>${tbl(`<th>Flight</th><th>Airline</th><th>To / from</th><th class="r">Arr</th><th class="r">Dep</th><th class="r">Total</th>`,
+      (d.flights || []).map((f) => `<tr class="cl ${F.q === (f.cs || f.reg) ? "on" : ""}" data-ap="q" data-v="${esc(f.cs || f.reg)}" title="Show only ${esc(f.fn || f.cs)}"><td><b>${esc(f.fn || f.cs || f.reg)}</b>${f.fn && f.cs && f.fn !== f.cs ? ` <span class="muted">${esc(f.cs)}</span>` : ""}</td>
+        <td>${f.al ? this._apLogo(f.al) + esc(f.aln || f.al) : `<span class="muted">${esc(f.reg || "private / other")}</span>`}</td><td>${esc((f.others || []).join(", "))}</td>
+        <td class="r">${num(f.arr)}</td><td class="r">${num(f.dep)}</td><td class="r"><b>${num(f.arr + f.dep)}</b></td></tr>`).join(""))}</div>`;
+    const routes = `<div class="panel"><h4>Airports, busiest first</h4>${tbl(`<th>Airport</th><th class="r">From</th><th class="r">To</th><th class="r">Total</th>`,
+      d.others.map((o) => `<tr class="cl ${F.q === o.code ? "on" : ""}" data-ap="q" data-v="${esc(o.code)}" title="${esc(o.name)}"><td><b>${esc(o.code)}</b> ${esc(o.location || o.name)}${o.country ? ` <span class="muted">${esc(o.country)}</span>` : ""}</td>
+        <td class="r">${num(o.arr)}</td><td class="r">${num(o.dep)}</td><td class="r"><b>${num(o.arr + o.dep)}</b></td></tr>`).join(""))}</div>`;
+    const types = `<div class="panel"><h4>Aircraft types</h4>${tbl(`<th>Type</th><th class="r">Movements</th>`,
+      d.types.map((t) => `<tr class="cl ${F.q === t.code ? "on" : ""}" data-ap="q" data-v="${esc(t.code)}"><td><b>${esc(t.code)}</b>${t.name && t.name !== t.code ? ` <span class="muted">${esc(t.name)}</span>` : ""}</td><td class="r">${num(t.n)}</td></tr>`).join(""))}</div>`;
+    const active = !this._apAt && d.active?.length ? `<div class="panel" style="margin-top:10px"><h4>In view now</h4><div class="fchips">${d.active.map((a) =>
+      `<button data-ap="q" data-v="${esc(a.cs)}"><ha-icon class="apdir ${a.dir}" icon="mdi:airplane-${a.dir === "arr" ? "landing" : "takeoff"}"></ha-icon><b>${esc(a.cs || a.hex.toUpperCase())}</b>
+        ${a.other ? `${a.dir === "arr" ? "from" : "to"} ${esc(a.other.iata || a.other.icao)}` : ""} <span class="n">${a.ground ? "on the ground" : `${num(a.d, 1)} nm`}</span></button>`).join("")}</div></div>` : "";
+    const HOW = { landed: "Seen landing", takeoff: "Seen taking off", final: "Lost from view on short final", climb: "First seen climbing out", seen: "Estimated: only seen in the air, away from the runway" };
+    const when = (t) => (P === "hour" || P === "day" ? hhmm(t) : new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
+    const list = `<div class="panel" style="margin-top:10px"><h4>Arrivals and departures${d.list.length >= 500 ? " (latest 500)" : ""}</h4>${tbl(`<th>Time</th><th></th><th>Flight</th><th>Airline</th><th>To / from</th><th>Type</th><th>Reg</th><th>Rwy</th>`,
+      d.list.map((m) => `<tr><td class="${m.how === "seen" ? "est" : ""}" title="${HOW[m.how] || ""}">${m.how === "seen" ? "≈" : ""}${esc(when(m.t))}</td>
+        <td><ha-icon class="apdir ${m.dir}" icon="mdi:airplane-${m.dir === "arr" ? "landing" : "takeoff"}" title="${m.dir === "arr" ? "Arrival" : "Departure"}"></ha-icon></td>
+        <td class="cl" data-ap="q" data-v="${esc(m.cs || m.reg || "")}"><b>${esc(m.fn || m.cs || m.reg || m.hex.toUpperCase())}</b>${m.fn && m.cs && m.fn !== m.cs ? ` <span class="muted">${esc(m.cs)}</span>` : ""}</td>
+        <td>${m.al ? this._apLogo(m.al) + esc(m.aln || m.al) : `<span class="muted">${esc(m.owner || "private / other")}</span>`}</td>
+        <td>${m.other ? `${m.dir === "arr" ? "from" : "to"} <b>${esc(m.other.iata || m.other.icao)}</b> ${esc(m.other.location || "")}` : `<span class="muted">–</span>`}</td>
+        <td title="${esc(m.type || "")}">${esc(m.icaoType || m.type || "")}</td><td>${esc(m.reg || "")}</td><td>${esc(m.rwy || "")}</td></tr>`).join(""))}
+      <div class="muted" style="font-size:.75em;margin-top:6px">Times: when it was seen landing or taking off; ≈ means estimated (only seen in the air). Tap a flight, airline, airport or type to filter by it.</div></div>`;
+    return tiles + chart + active + `<div class="grid2">${airlines}${flights}</div><div class="grid2">${routes}${types}</div>` + list;
+  }
+
+  _apChart(el, d) {
+    if (!el) return;
+    const items = d.slots, P = d.period;
+    const W = Math.max(280, el.clientWidth || 600), H = 150, pad = { l: 30, r: 4, t: 8, b: 18 };
+    const max = Math.max(1, ...items.map((x) => x.arr + x.dep));
+    const bw = (W - pad.l - pad.r) / items.length, y = (v) => pad.t + (1 - v / max) * (H - pad.t - pad.b);
+    const lab = (t) => (P === "hour" ? hhmm(t) : P === "day" ? new Date(t).toLocaleTimeString([], { hour: "numeric" }) : P === "month" ? String(new Date(t).getDate()) : new Date(t).toLocaleDateString([], { month: "short" }));
+    const drill = P !== "hour";
+    let g = "";
+    for (const v of [0, max]) g += `<line class="grid" x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}"/><text class="ax" x="${pad.l - 4}" y="${y(v) + 3}" text-anchor="end">${num(v)}</text>`;
+    items.forEach((s, i) => {
+      const x = pad.l + i * bw + 1, w = Math.max(1, bw - 2), ya = y(s.arr), yt = y(s.arr + s.dep);
+      const tip = `<title>${esc(lab(s.t))}: ${num(s.arr)} arrivals, ${num(s.dep)} departures</title>`;
+      const da = drill ? ` data-ap="drill" data-v="${s.t}"` : "";
+      if (s.arr) g += `<rect x="${x.toFixed(1)}" y="${ya.toFixed(1)}" width="${w.toFixed(1)}" height="${(y(0) - ya).toFixed(1)}" fill="var(--ap-arr)"${da}>${tip}</rect>`;
+      if (s.dep) g += `<rect x="${x.toFixed(1)}" y="${yt.toFixed(1)}" width="${w.toFixed(1)}" height="${(ya - yt).toFixed(1)}" fill="var(--ap-dep)"${da}>${tip}</rect>`;
+      if (drill && !s.arr && !s.dep) g += `<rect x="${x.toFixed(1)}" y="${pad.t}" width="${w.toFixed(1)}" height="${H - pad.t - pad.b}" fill="transparent"${da}>${tip}</rect>`;
+      const every = Math.ceil(items.length / 12);
+      if (i % every === 0) g += `<text class="ax" x="${(x + w / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${esc(lab(s.t))}</text>`;
+    });
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}">${g}</svg>`;
+  }
+
+  // The regular schedule, as each airline's timetable here (busiest airline first).
+  _apScheduleHtml(d) {
+    const all = d.flights || [], reg = all.filter((f) => f.regular), occ = all.length - reg.length;
+    const fl = this._apOcc ? all : reg;
+    const tm = (m) => hhmm(new Date(2000, 0, 1, Math.floor(m / 60), m % 60).getTime());
+    const DAY = [[1, "M"], [2, "T"], [3, "W"], [4, "T"], [5, "F"], [6, "S"], [0, "S"]];
+    const dayName = (i) => new Date(2023, 0, 1 + i).toLocaleDateString([], { weekday: "long" });
+    const days = (f) => `<span class="apdays">${DAY.map(([i, l]) => `<b class="${f.days[i] ? "on" : ""}" title="${dayName(i)}: seen ${f.flew[i]}×">${l}</b>`).join("")}</span>`;
+    const next = (t) => {
+      if (!t) return "";
+      const dd = new Date(t), today = new Date();
+      const sameDay = dd.toDateString() === today.toDateString();
+      return sameDay ? `today ${hhmm(t)}` : `${dd.toLocaleDateString([], { weekday: "short" })} ${hhmm(t)}`;
+    };
+    const head = `<div class="panel" style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><ha-icon icon="mdi:calendar-clock" style="color:var(--primary-color)"></ha-icon>
+      <div style="flex:1;min-width:240px;font-size:.85em"><b>${num(reg.filter((f) => f.dir === "arr").length)}</b> regular arrivals and <b>${num(reg.filter((f) => f.dir === "dep").length)}</b> departures,
+        worked out from the last ${d.days / 7} weeks of the log. A flight number counts as regular once it's been seen on 3 or more days at much the same time; its days are the ones it flew at least every other week.
+        Times are when it was seen landing or taking off, so they run a few minutes off the published timetable.</div>
+      <div class="chips"><button data-ap="sort" data-v="time" class="${this._apSort !== "count" ? "on" : ""}">By time</button><button data-ap="sort" data-v="count" class="${this._apSort === "count" ? "on" : ""}">Most frequent</button></div>
+      ${occ ? `<button class="btn ${this._apOcc ? "on" : ""}" data-ap="occ"><ha-icon icon="mdi:${this._apOcc ? "eye" : "eye-off"}-outline"></ha-icon>Occasional (${num(occ)})</button>` : ""}</div>`;
+    if (!fl.length) {
+      return head + `<div class="empty">${all.length ? "No regular flights match yet." : "Not enough history yet. Flights show up here once they've been logged on a few different days, so give it a few days; the picture fills in over a couple of weeks."}</div>`;
+    }
+    // Group by airline, busiest (most regular flights seen) first.
+    const groups = new Map();
+    for (const f of fl) {
+      const g = groups.get(f.al) || { al: f.al, name: f.aln, list: [], n: 0 };
+      g.list.push(f);
+      g.n += f.seen;
+      groups.set(f.al, g);
+    }
+    const sorted = [...groups.values()].sort((a, b) => b.n - a.n);
+    return head + sorted.map((g) => {
+      g.list.sort(this._apSort === "count" ? (a, b) => b.seen - a.seen || a.time - b.time : (a, b) => a.time - b.time);
+      const arr = g.list.filter((f) => f.dir === "arr").length, dep = g.list.length - arr;
+      return `<div class="panel apal"><h4>${this._apLogo(g.al)}${esc(g.name)} <span class="muted" style="font-weight:400;text-transform:none;letter-spacing:0">${num(arr)} arrival${arr === 1 ? "" : "s"} · ${num(dep)} departure${dep === 1 ? "" : "s"}</span></h4>
+        <div class="apscroll"><table><thead><tr><th>Usual time</th><th></th><th>Flight</th><th>To / from</th><th>Days</th><th class="r">Seen</th><th>Next expected</th><th>Type</th></tr></thead><tbody>
+        ${g.list.map((f) => `<tr class="cl ${this._apF.q === f.cs ? "on" : ""}" data-ap="q" data-v="${esc(f.cs)}" title="First seen ${esc(new Date(f.first).toLocaleDateString())}, last ${esc(new Date(f.last).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}">
+          <td><b>${esc(tm(f.time))}</b> <span class="muted">±${num(f.spread)} min</span></td>
+          <td><ha-icon class="apdir ${f.dir}" icon="mdi:airplane-${f.dir === "arr" ? "landing" : "takeoff"}"></ha-icon></td>
+          <td><b>${esc(f.fn || f.cs)}</b>${f.fn && f.fn !== f.cs ? ` <span class="muted">${esc(f.cs)}</span>` : ""}${f.regular ? "" : ` <span class="muted">(occasional)</span>`}</td>
+          <td>${f.other ? `${f.dir === "arr" ? "from" : "to"} <b>${esc(f.other.iata || f.other.icao)}</b> ${esc(f.other.location || "")}` : ""}</td>
+          <td>${days(f)}</td><td class="r" title="${num(f.seen)} of ${num(f.expected)} expected days">${num(f.seen)}${f.expected ? ` <span class="muted">${Math.round(f.rate * 100)}%</span>` : ""}</td>
+          <td>${esc(next(f.next))}</td><td>${esc(f.type || "")}</td></tr>`).join("")}</tbody></table></div></div>`;
+    }).join("");
   }
 
   // ---- alerts -------------------------------------------------------------------------------

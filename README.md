@@ -5,7 +5,7 @@ its own in any browser.**
 
 Two pieces that work together:
 
-- **`skyaware-card`**: a Home Assistant Lovelace card with seven tabs. A live map with range rings and altitude-coloured
+- **`skyaware-card`**: a Home Assistant Lovelace card with eight tabs. A live map with range rings and altitude-coloured
   trails, a sortable aircraft list, a flight page (route, progress, estimated arrival, photo, live data), a
   **cockpit view** (the selected aircraft's view over Google's photorealistic 3D world, banking with the aircraft;
   optional, needs a free Cesium ion token), a coverage polar chart, alert settings, and your original SkyAware page.
@@ -114,6 +114,14 @@ then find **ADS-B Monitor** in the Add-on Store and **Install**.
   scaling) with the runway, distance to the threshold, and how far high or low and left or right it is. Runway data
   comes from [OurAirports](https://ourairports.com/data/) (free, fetched at most monthly). It's computed from the
   aircraft's reported position, not a real ILS signal.
+- **Local Airport**: a running log of every arrival at and departure from your local airport that the receiver sees
+  (flights whose route starts or ends there, and anything seen landing or taking off there): flight number, airline,
+  where from / to, aircraft type, registration, runway and time. View it by hour, day, month or year (tap a bar to
+  zoom in, ‹ › to go back), with airlines, flights, airports and types listed busiest first, and filter by airline,
+  direction, or any flight number, airport, type or registration. **Schedule** works out the regular flights from the
+  last eight weeks: each airline's timetable here with the usual time, days of the week, how reliably it runs and when
+  it's next expected. Needs adsb-monitor (it logs around the clock, in `data/airport-<ICAO>.jsonl`). The owner picks
+  the airport from the ones nearest the receiver (or `AIRPORT` in `.env`); set `TZ` to the airport's time zone.
 - **Coverage**: polar chart of the farthest position heard in each 5° of bearing, for three altitude bands, over
   today / 7 days / 30 days / all time, with records and per-day charts.
 - **Alerts**: everything below, as switches, plus a test button and the alert log.
