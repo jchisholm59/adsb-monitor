@@ -163,6 +163,8 @@ then find **ADS-B Monitor** in the Add-on Store and **Install**.
     was already from that close.
   - Alerts include a photo (Planespotters) and route when available. You can set a per-aircraft cooldown (2 h by
     default) and quiet hours; quiet hours (which also cover arrivals) never hold back emergencies or watched flights.
+- **Airport log**: every arrival at and departure from your local airport that the receiver sees, kept for good, for
+  the card's [Local Airport tab](#local-airport-traffic-and-schedule); optionally with months of history from OpenSky.
 - **Coverage history**: the farthest position per 5° bearing and altitude band, per day (kept 60 days) and all
   time, with the flight that set each record. A position only counts if it agrees with the aircraft's previous one,
   so CPR decoding glitches and MLAT jumps don't inflate your range.
@@ -345,6 +347,80 @@ address out for 15 minutes. With no `ADMIN_PASSWORD`, nothing changes: no sign-i
 - To put it on the internet, use a tunnel (Cloudflare Tunnel, Tailscale Funnel) rather than opening a port on your
   router. Don't rely on "only trust my LAN" instead of a password: through a tunnel, every visitor arrives from your LAN.
 
+## Local airport traffic and schedule
+
+![Local Airport tab: a month of arrivals and departures at Halifax Stanfield, by day, with airlines and flights busiest first](docs/airport.png)
+
+![Schedule: the regular flights worked out from the log, as each airline's timetable](docs/airport-schedule.png)
+
+The **Local Airport** tab builds up a record of the traffic at your airport (`AIRPORT` in `.env`, or picked on the tab)
+from what your receiver sees, and works out its regular schedule from it. It needs adsb-monitor, which does the logging
+around the clock.
+
+**What's logged.** Each aircraft in view whose route ([adsb.im](https://adsb.im), checked against its position) starts,
+ends or stops at the airport, and anything seen landing on or taking off from its runways, private flights included.
+One line per movement in `data/airport-<ICAO>.jsonl` (each airport keeps its own log; nothing is ever thrown away):
+arrival or departure, time, flight number (AC604) and callsign (ACA604), airline, where from or to, aircraft type,
+registration and runway. A movement is logged when the aircraft lands, when a departure is 40 nm out, or once it's
+been out of sight for 10 minutes.
+
+**How good the times are.** A receiver some way from the field rarely sees the runway, so each time says how it was
+found:
+
+| On the tab | Meaning |
+|---|---|
+| plain | seen landing (on the ground, or within 300 ft of the field and not climbing) or taking off (on the ground, then airborne) |
+| plain | lost from view low on short final (counted as landed then), or first seen climbing out right over the field |
+| ≈ | only seen in the air, away from the airport: estimated from its closest distance and ground speed |
+| ◦ | from OpenSky's archive (below): history from before the log started, or a flight the receiver missed; OpenSky's own estimate |
+
+Landing runways come from the approach (the same "on final" logic as the arrival alerts), takeoff runways from the
+heading on the climb-out.
+
+**Views.** Hour (in 5-minute slots), day (hours), month (days) or year (months), with ‹ › to go back and **tap a bar
+to zoom in**. Tiles for arrivals, departures, the busiest slot and the busiest airline; arrivals and departures stacked
+in the chart; then airlines, flights, airports and aircraft types, each **busiest first**; what's in view now; and
+every movement. **Filters**: a search box (flight number, callsign, airline, airport code or city, type, registration),
+an airline list and Arrivals / Departures. Tap any airline, flight, airport or type to filter by it.
+
+**Schedule.** The regular flights, worked out from the last 8 weeks of the log and shown as each airline's timetable
+(busiest airline first; by time of day or most frequent). A flight number counts as regular once it's been seen on 3 or
+more days at much the same time of day (within ±40 minutes on average; the spread is shown). Its days of the week are
+the ones it flew on at least every other week since it was first seen, and **Seen** says how many of those days it
+actually turned up. **Next expected** is the next day on that pattern at its usual time. Times are when it was seen
+landing or taking off, so they run a few minutes off the published timetable. Flights seen on fewer days, or at
+scattered times, are under **Occasional**. Season changes show up as the old pattern fades and a new one builds.
+
+**History from OpenSky.** On its own the log starts the day you install it, and the schedule needs a few days to show
+anything and a couple of weeks to be reliable. With a free [OpenSky Network](https://opensky-network.org) account,
+adsb-monitor fills in the `OPENSKY_DAYS` (90) days before its own log started from OpenSky's archive of the airport's
+arrivals and departures, so the schedule is there from the first day:
+
+1. Sign up at [opensky-network.org](https://opensky-network.org), then **My OpenSky → Account → API client**: create a
+   client and copy its **client id and secret** (OpenSky's API takes the pair, not a single token).
+2. Put them in `.env` as `OPENSKY_CLIENT_ID` and `OPENSKY_CLIENT_SECRET` and restart.
+
+It works backwards one request a minute, two days of arrivals or departures at a time; 90 days takes about an hour and
+a half and about 2,700 of the account's 4,000 daily credits (if they run out, it carries on the next day). It never
+overlaps the receiver's own records. OpenSky often doesn't know where a flight came from or went to; the callsign's
+route from adsbdb fills that in. The tab's header says how far back it has got.
+
+**Flights the receiver missed.** A receiver some way off can't hear a light aircraft low near the field, and ADS-B
+doesn't carry a route (routes come from databases keyed by airline callsigns, which a Cessna flying under its
+registration isn't in), so a small plane seen only in the air isn't known to be going to or from the airport. With the
+same OpenSky account, the monitor also checks each finished UTC day once OpenSky's nightly batch has it (from 06:00
+UTC the next morning) and adds the arrivals and departures the receiver didn't log: OpenSky works out airports from
+where each track starts and ends, with receivers that may be closer to the field. That also covers any time the
+receiver or the monitor was down. A flight counts as already logged when the same aircraft (or callsign) went the same
+way within an hour of OpenSky's time. About 60 credits a day.
+
+**Time zone.** Hours, days and the schedule are in the monitor's local time. A server is often on UTC: set `TZ` in
+`.env` to the airport's zone (e.g. `America/Halifax`), which also fixes the times in alert messages.
+
+**Choosing the airport.** Signed in (or with no `ADMIN_PASSWORD`), **Change airport** on the tab lists the ten
+airports with airline service nearest the receiver, or takes any ICAO or IATA code. Landing alerts, runways and the
+log follow it; switching back picks up that airport's log where it left off. Guests see the tab but can't change it.
+
 ## Configuration
 
 ### `.env` (monitor)
@@ -355,7 +431,10 @@ address out for 15 minutes. With no `ADMIN_PASSWORD`, nothing changes: no sign-i
 | `PIAWARE` | `http://piaware.local` | Your PiAware / dump1090-fa box |
 | `SKYAWARE_PATH` | `/skyaware/` | Where SkyAware is served on it |
 | `LAT`, `LON` | from PiAware | Receiver position, only if you want to override PiAware's |
-| `AIRPORT` | none | ICAO code of your airport for landing alerts, e.g. `KBOS`, `EGLL`. Looked up in [OurAirports](https://ourairports.com/data/) |
+| `AIRPORT` | none | ICAO code of your airport (e.g. `KBOS`, `EGLL`), for landing alerts and the [Local Airport tab](#local-airport-traffic-and-schedule). Looked up in [OurAirports](https://ourairports.com/data/). One picked on the tab wins |
+| `TZ` | the machine's | Time zone for the Local Airport tab's hours, days and schedule, and for alert times, e.g. `America/Halifax`. Set it when the server runs on UTC |
+| `OPENSKY_CLIENT_ID`, `OPENSKY_CLIENT_SECRET` | none | A free [OpenSky Network](https://opensky-network.org) API client (My OpenSky → Account → API client), to fill the Local Airport tab with history from before the monitor started logging, and each night with the flights the receiver missed |
+| `OPENSKY_DAYS` | `90` | How far back that history goes (up to 365) |
 | `AIRPORT_NAME`, `AIRPORT_IATA`, `AIRPORT_LAT`, `AIRPORT_LON`, `AIRPORT_ELEV` | from OurAirports | Overrides (e.g. a shorter name for notifications) |
 | `HA_WEBHOOK` | none | HA webhook URL |
 | `NTFY_URL` | none | ntfy topic URL for phone alerts without HA, e.g. `https://ntfy.sh/<long-random-topic>`. With neither this nor `HA_WEBHOOK`, alerts are only logged |
@@ -367,7 +446,7 @@ address out for 15 minutes. With no `ADMIN_PASSWORD`, nothing changes: no sign-i
 | `CESIUM_TOKEN` | none | Cesium ion token for the Cockpit tab, for everyone using the dashboard (and guests) |
 | `ADMIN_TRUSTED_IPS` | none | Addresses always treated as signed in (the HA add-on sets Home Assistant's ingress proxy) |
 | `PORT` | `7100` | Dashboard, API and proxy port |
-| `DATA_DIR` | `./data` | Where settings, coverage and the alert log are kept (the HA add-on uses `/data`) |
+| `DATA_DIR` | `./data` | Where settings, coverage, the alert log and the airport logs are kept (the HA add-on uses `/data`) |
 | `MILITARY_RADIUS`, `HELI_RADIUS` | `30`, `10` | Starting alert distances (nm); then set in the card |
 | `COOLDOWN_HOURS` | `2` | Starting per-aircraft cooldown; then set in the card |
 | `OVERHEAD_RADIUS` | `3` | Starting overhead distance (nm); then set in the card |
@@ -390,7 +469,7 @@ address out for 15 minutes. With no `ADMIN_PASSWORD`, nothing changes: no sign-i
 | `sdr` | none | Optional, and only for a [Pi-SDR](https://github.com/jchisholm59/Pi-SDR) receiver on your network: a **Listen** panel on the Map tab (and in the Cockpit while it's open) that plays the airband. Without `sdr` it doesn't appear; other SDR software and internet streams aren't supported. E.g. `{url: http://192.168.1.30:8073, channels: [{name: Approach, freq: 119.2}, {name: Tower, freq: 118.4}, {name: Ground, freq: 121.9}, {name: ATIS, freq: 121.0, scan: false}]}` (MHz, AM). Each channel's button lights up while it's active (Pi-SDR watches them all at once, so they must fit in about 6 MHz); **Scan** follows whichever is talking (list order first, `scan: false` leaves one out), **Lock** or tapping a channel stays on it, **SQL** sets the squelch (and how strong a signal must be to light up). A channel's **⊘** takes it out of the scan (remembered in your browser; `scan: false` starts it out), e.g. ATIS, which never stops. Not scanning, a channel named Tower or Approach switches to the one named Ground when the aircraft you follow in the Cockpit lands. Stop (or closing the page) tunes the receiver back. Plain-http receivers only work from an http dashboard. Needs Pi-SDR from 2026-10-21 (watch mode) |
 
 ## Data sources
-All free, keyless and CORS-enabled. Lookups are cached.
+All free and cached; all keyless except OpenSky (optional).
 - Routes: [adsb.im](https://adsb.im) `routeset`, which checks each route against the aircraft's position (the free route
   databases are often out of date). The monitor asks for every callsign in view in one request every 30 s, over http,
   with a User-Agent naming a contact (`ROUTES_CONTACT`), as [adsb.im's API rules](https://adsb.im/api) require; the card
@@ -401,6 +480,9 @@ All free, keyless and CORS-enabled. Lookups are cached.
 - Military flags and helicopter types: [tar1090-db](https://github.com/wiedehopf/tar1090-db) and SkyAware's own
   ICAO type table.
 - Airports: [OurAirports](https://ourairports.com/data/) (public domain).
+- Local Airport history (optional): [OpenSky Network](https://opensky-network.org)'s arrivals and departures by
+  airport, with a free account's API client. For non-commercial use under
+  [OpenSky's terms](https://opensky-network.org/about/terms-of-use).
 - Basemap: Esri World Gray Canvas and World Imagery (Esri, Maxar, Earthstar Geographics, HERE, Garmin, © OpenStreetMap contributors).
 - Airline logos: FlightAware's public logo images.
 
@@ -409,7 +491,7 @@ identifiers (hex, callsign) and, for route checks, aircraft positions to the ser
 
 ## Notes
 - **Arrival times are estimates**: distance to go divided by current ground speed. Approach and holding add a few
-  minutes. Scheduled and actual times would need a paid API such as FlightAware AeroAPI.
+  minutes. Published scheduled and actual times would need a paid API such as FlightAware AeroAPI; the Local Airport tab's Schedule works out the regular times from what the receiver sees instead.
 - The monitor's JSON API (the dashboard itself is at `/`):
   | | |
   |---|---|
@@ -420,6 +502,10 @@ identifiers (hex, callsign) and, for route checks, aircraft positions to the ser
   | `GET /api/alerts` | last 100 alerts |
   | `GET /api/classes` | military / helicopter flags (and type, registration) for the aircraft in view |
   | `POST /api/test-alert` | send a test notification |
+  | `GET /api/airport/stats` | the Local Airport tab: `period` = `hour` / `day` / `month` / `year`, `at` (ms, any time in the period; default now), filters `al` (airline ICAO code, `-` = none), `dir` (`arr` / `dep`), `q` (text). Slots, totals, airlines, flights, airports and types busiest first, in-view flights, movements, OpenSky progress |
+  | `GET /api/airport/schedule` | the regular flights from the last `days` (default 56) days, same filters |
+  | `GET /api/airport/nearby` | the ten airports with airline service nearest the receiver |
+  | `POST /api/airport/set` | `{"code": "CYHZ"}` (ICAO or IATA) to change the airport (signed in) |
   | `GET /api/auth`, `POST /api/login` | with `ADMIN_PASSWORD`: whether this request is signed in; `{password}` → `{token}`, sent as `Authorization: Bearer <token>` (needed for settings, watch, alerts and test alerts) |
 - Without `ADMIN_PASSWORD`, anyone who can reach the monitor's port can change its alert settings: keep it on your LAN
   or VPN, or set one (see [Sharing it with guests](#sharing-it-with-guests)).

@@ -2326,8 +2326,8 @@ class SkyAwareCard extends HTMLElement {
     const since = st?.since ?? this._apSched?.since, count = st?.count, bf = st?.backfill || this._apSched?.backfill;
     const day = (t) => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
     const bfLine = !bf || bf.state === "off" ? (admin ? `History: add a free OpenSky account (OPENSKY_CLIENT_ID / _SECRET in adsb-monitor's .env) to fill in the ${bf?.days || 90} days before this log started.` : "")
-      : bf.error ? `OpenSky history: ${bf.error}` : bf.state === "done" ? `History from OpenSky back to ${day(bf.from)}.`
-      : bf.from ? `Filling in history from OpenSky: back to ${day(bf.from)} so far (going back ${bf.days} days).` : "Filling in history from OpenSky…";
+      : [bf.error ? `OpenSky: ${bf.error}` : bf.from && bf.to && bf.from < bf.to ? (bf.days && bf.from <= Date.now() - (bf.days - 1) * 86400000 ? `History from OpenSky back to ${day(bf.from)}.` : `Filling in history from OpenSky: back to ${day(bf.from)} so far (going back ${bf.days} days).`) : "Filling in history from OpenSky…",
+          bf.gapThrough ? `Flights this receiver missed added from OpenSky nightly (${num(bf.gapAdded)} so far, through ${day(bf.gapThrough)}).` : "Flights this receiver misses are added from OpenSky each night."].join(" ");
     let h = `<div class="panel aphead"><ha-icon icon="mdi:airport" style="color:var(--primary-color);--mdc-icon-size:28px"></ha-icon>
       <div style="flex:1;min-width:200px"><div style="font-size:1.05em">${ap ? `<b>${esc(ap.iata || ap.icao)}</b> · ${esc(ap.name)}` : "No local airport chosen"}</div>
         <div class="muted" style="font-size:.8em">${ap ? `${esc(ap.icao)} · ${since ? `logging since ${esc(new Date(since).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }))}${count !== undefined ? ` · ${num(count)} movements` : ""}` : "nothing logged yet: arrivals and departures appear here as the receiver sees them"}` : ""}</div>
@@ -2394,16 +2394,16 @@ class SkyAwareCard extends HTMLElement {
     const active = !this._apAt && d.active?.length ? `<div class="panel" style="margin-top:10px"><h4>In view now</h4><div class="fchips">${d.active.map((a) =>
       `<button data-ap="q" data-v="${esc(a.cs)}"><ha-icon class="apdir ${a.dir}" icon="mdi:airplane-${a.dir === "arr" ? "landing" : "takeoff"}"></ha-icon><b>${esc(a.cs || a.hex.toUpperCase())}</b>
         ${a.other ? `${a.dir === "arr" ? "from" : "to"} ${esc(a.other.iata || a.other.icao)}` : ""} <span class="n">${a.ground ? "on the ground" : `${num(a.d, 1)} nm`}</span></button>`).join("")}</div></div>` : "";
-    const HOW = { landed: "Seen landing", takeoff: "Seen taking off", final: "Lost from view on short final", climb: "First seen climbing out", seen: "Estimated: only seen in the air, away from the runway", opensky: "From OpenSky's archive (before this receiver's log): its estimate of the time" };
+    const HOW = { landed: "Seen landing", takeoff: "Seen taking off", final: "Lost from view on short final", climb: "First seen climbing out", seen: "Estimated: only seen in the air, away from the runway", opensky: "From OpenSky's archive (before this receiver's log): its estimate of the time", gap: "Missed by this receiver, added from OpenSky's archive: its estimate of the time" };
     const when = (t) => (P === "hour" || P === "day" ? hhmm(t) : new Date(t).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }));
     const list = `<div class="panel" style="margin-top:10px"><h4>Arrivals and departures${d.list.length >= 500 ? " (latest 500)" : ""}</h4>${tbl(`<th>Time</th><th></th><th>Flight</th><th>Airline</th><th>To / from</th><th>Type</th><th>Reg</th><th>Rwy</th>`,
-      d.list.map((m) => `<tr><td class="${m.how === "seen" || m.how === "opensky" ? "est" : ""}" title="${HOW[m.how] || ""}">${m.how === "seen" ? "≈" : m.how === "opensky" ? "◦" : ""}${esc(when(m.t))}</td>
+      d.list.map((m) => `<tr><td class="${m.how === "seen" || m.how === "opensky" ? "est" : ""}" title="${HOW[m.gap ? "gap" : m.how] || ""}">${m.how === "seen" ? "≈" : m.how === "opensky" ? "◦" : ""}${esc(when(m.t))}</td>
         <td><ha-icon class="apdir ${m.dir}" icon="mdi:airplane-${m.dir === "arr" ? "landing" : "takeoff"}" title="${m.dir === "arr" ? "Arrival" : "Departure"}"></ha-icon></td>
         <td class="cl" data-ap="q" data-v="${esc(m.cs || m.reg || "")}"><b>${esc(m.fn || m.cs || m.reg || m.hex.toUpperCase())}</b>${m.fn && m.cs && m.fn !== m.cs ? ` <span class="muted">${esc(m.cs)}</span>` : ""}</td>
         <td>${m.al ? this._apLogo(m.al) + esc(m.aln || m.al) : `<span class="muted">${esc(m.owner || "private / other")}</span>`}</td>
         <td>${m.other ? `${m.dir === "arr" ? "from" : "to"} <b>${esc(m.other.iata || m.other.icao)}</b> ${esc(m.other.location || "")}` : `<span class="muted">–</span>`}</td>
         <td title="${esc(m.type || "")}">${esc(m.icaoType || m.type || "")}</td><td>${esc(m.reg || "")}</td><td>${esc(m.rwy || "")}</td></tr>`).join(""))}
-      <div class="muted" style="font-size:.75em;margin-top:6px">Times: when it was seen landing or taking off; ≈ estimated (only seen in the air); ◦ from OpenSky's archive. Tap a flight, airline, airport or type to filter by it.</div></div>`;
+      <div class="muted" style="font-size:.75em;margin-top:6px">Times: when it was seen landing or taking off; ≈ estimated (only seen in the air); ◦ from OpenSky's archive (history, or a flight this receiver missed). Tap a flight, airline, airport or type to filter by it.</div></div>`;
     return tiles + chart + active + `<div class="grid2">${airlines}${flights}</div><div class="grid2">${routes}${types}</div>` + list;
   }
 

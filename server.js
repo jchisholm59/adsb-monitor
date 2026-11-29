@@ -1121,76 +1121,110 @@ async function airportNames(codes) {
   }
   return cache;
 }
+// The receiver already has this movement: the same aircraft (or callsign), same direction, within an hour.
+function haveMove(m) {
+  for (let i = firstAt(m.t - 3600_000); i < moves.length && moves[i].t <= m.t + 3600_000; i++) {
+    const x = moves[i];
+    if (x.dir === m.dir && (x.hex === m.hex || (m.cs && x.cs === m.cs))) return true;
+  }
+  return false;
+}
+// One OpenSky request: the airport's arrivals or departures from `begin` to `end` (s), as movements, those the log
+// already has left out. {wait: s} when the day's credits are used up.
+async function osMoves(dir, begin, end, extra) {
+  const ap = settings.airport, token = await osToken();
+  const r = await fetchT(`https://opensky-network.org/api/flights/${dir}?airport=${ap.icao}&begin=${begin}&end=${end - 1}`, { headers: { Authorization: `Bearer ${token}` } }, 60_000);
+  if (r.status === 429) return { wait: Number(r.headers.get('x-rate-limit-retry-after-seconds')) || 3600 };
+  if (r.status === 401) backfill.token = null;
+  if (!r.ok && r.status !== 404) throw new Error(`OpenSky HTTP ${r.status}`);
+  const list = r.status === 404 ? [] : await r.json(), arr = dir === 'arrival';
+  const flights = (Array.isArray(list) ? list : []).filter((f) => f.icao24 && (arr ? f.estArrivalAirport === ap.icao : f.estDepartureAirport === ap.icao));
+  const [names, acs] = await Promise.all([airportNames(flights.map((f) => (arr ? f.estDepartureAirport : f.estArrivalAirport))), regTypes(flights.map((f) => f.icao24.toLowerCase()))]);
+  const out = [];
+  for (const f of flights) {
+    const cs = (f.callsign || '').trim().toUpperCase(), hex = f.icao24.toLowerCase();
+    const oc = arr ? f.estDepartureAirport : f.estArrivalAirport, o = oc && oc !== ap.icao ? names[oc] : null;
+    const m = { t: (arr ? f.lastSeen : f.firstSeen) * 1000, dir: arr ? 'arr' : 'dep', how: 'opensky', ...extra, cs, hex, rwy: '',
+      other: o ? { ...o } : oc && oc !== ap.icao ? { iata: '', icao: oc, name: '', location: '', country: '' } : null };
+    if (haveMove(m)) continue;
+    const al = AIRLINE_CS.exec(cs);
+    if (al) {
+      const fi = await flightInfo(cs);
+      Object.assign(m, { al: al[1], aln: fi?.name || airlineNames[al[1]]?.name || '', fn: fi?.fn || (airlineNames[al[1]]?.iata ? airlineNames[al[1]].iata + al[2] : '') });
+      // OpenSky often doesn't know the other end: the callsign's route (adsbdb), when its other end is this airport.
+      const here = (x) => x && (x.icao === ap.icao || (ap.iata && x.iata === ap.iata));
+      if (!m.other && fi && (arr ? here(fi.d) && fi.o : here(fi.o) && fi.d)) m.other = { ...(arr ? fi.o : fi.d) };
+    }
+    out.push(Object.assign(m, acs.get(hex) || { reg: '', type: '', icaoType: '' }));
+  }
+  return { moves: out, total: flights.length };
+}
+const ymd = (s) => new Date(s * 1000).toISOString().slice(0, 10);
+
+// Two jobs, one request a minute between them:
+// - Gap fill (first): every finished UTC day since the receiver's own log started, once OpenSky's nightly batch has it
+//   (from 06:00 UTC the next day), adds the flights the receiver missed: low or small traffic it couldn't see, and any
+//   time the receiver or this monitor was down. Marked gap: true.
+// - History: the OPENSKY_DAYS before the receiver's log started, working backwards two days at a time.
 async function backfillStep() {
   const ap = settings.airport;
-  if (backfill.state === 'off' || backfill.busy || !ap || !OS_DAYS || Date.now() < backfill.next || movesIcao !== ap.icao) return;
+  if (backfill.state === 'off' || backfill.busy || !ap || Date.now() < backfill.next || movesIcao !== ap.icao) return;
   backfill.busy = true;
   try {
     const st = readJson(osFile(ap.icao), null) || {};
-    // Back to where the receiver's own log starts (or now), whole UTC days.
     const own = moves.find((m) => m.how !== 'opensky');
     if (!st.until) st.until = Math.floor((own ? own.t : Date.now()) / 86400_000) * 86400; // seconds, a UTC midnight
-    const stop = Math.floor((Date.now() - OS_DAYS * 86400_000) / 86400_000) * 86400;
-    st.at ??= st.until; // filled back to here
+    st.gap ??= st.until; // the next UTC day to gap-fill
+    st.gapDir ??= 'arrival';
+    st.gapAdded ??= 0;
+    st.at ??= st.until; // history filled back to here
     st.dir ??= 'arrival';
-    if (st.at <= stop) {
+    const nowS = Date.now() / 1000, stop = Math.floor((Date.now() - OS_DAYS * 86400_000) / 86400_000) * 86400;
+    let job = null;
+    if (nowS >= st.gap + 86400 + 6 * 3600) job = 'gap';
+    else if (OS_DAYS && st.at > stop) job = 'history';
+    if (!job) {
       backfill.state = 'done';
-      backfill.next = Date.now() + 6 * 3600_000;
+      backfill.next = Date.now() + 30 * 60000; // next look: whether yesterday is ready
       return;
     }
     backfill.state = 'running';
-    const end = st.at, begin = Math.max(stop, end - 2 * 86400);
-    const token = await osToken();
-    const r = await fetchT(`https://opensky-network.org/api/flights/${st.dir}?airport=${ap.icao}&begin=${begin}&end=${end - 1}`, { headers: { Authorization: `Bearer ${token}` } }, 60_000);
-    if (r.status === 429) {
-      const wait = Number(r.headers.get('x-rate-limit-retry-after-seconds')) || 3600;
+    const gap = job === 'gap', dir = gap ? st.gapDir : st.dir;
+    const begin = gap ? st.gap : Math.max(stop, st.at - 2 * 86400), end = gap ? st.gap + 86400 : st.at;
+    const r = await osMoves(dir, begin, end, gap ? { gap: true } : {});
+    if (r.wait) {
       backfill.state = 'paused';
-      backfill.error = `OpenSky's daily credits are used up: carrying on in ${Math.round(wait / 3600)} h`;
-      backfill.next = Date.now() + wait * 1000;
+      backfill.error = `OpenSky's daily credits are used up: carrying on in ${Math.round(r.wait / 3600)} h`;
+      backfill.next = Date.now() + r.wait * 1000;
       return;
     }
-    if (r.status === 401) backfill.token = null;
-    if (!r.ok && r.status !== 404) throw new Error(`OpenSky HTTP ${r.status}`);
-    const list = r.status === 404 ? [] : await r.json();
-    const arr = st.dir === 'arrival';
-    const flights = (Array.isArray(list) ? list : []).filter((f) => f.icao24 && (arr ? f.estArrivalAirport === ap.icao : f.estDepartureAirport === ap.icao));
-    const [names, acs] = await Promise.all([airportNames(flights.map((f) => (arr ? f.estDepartureAirport : f.estArrivalAirport))), regTypes(flights.map((f) => f.icao24.toLowerCase()))]);
-    let n = 0;
-    for (const f of flights) {
-      const cs = (f.callsign || '').trim().toUpperCase(), hex = f.icao24.toLowerCase();
-      const t = (arr ? f.lastSeen : f.firstSeen) * 1000;
-      if (own && t >= own.t) continue;
-      const oc = arr ? f.estDepartureAirport : f.estArrivalAirport, o = oc && oc !== ap.icao ? names[oc] : null;
-      const m = { t, dir: arr ? 'arr' : 'dep', how: 'opensky', cs, hex, rwy: '', other: o ? { ...o } : oc && oc !== ap.icao ? { iata: '', icao: oc, name: '', location: '', country: '' } : null };
-      const al = AIRLINE_CS.exec(cs);
-      if (al) {
-        const fi = await flightInfo(cs);
-        Object.assign(m, { al: al[1], aln: fi?.name || airlineNames[al[1]]?.name || '', fn: fi?.fn || (airlineNames[al[1]]?.iata ? airlineNames[al[1]].iata + al[2] : '') });
-        // OpenSky often doesn't know the other end: the callsign's route (adsbdb), when its other end is this airport.
-        const here = (x) => x && (x.icao === ap.icao || (ap.iata && x.iata === ap.iata));
-        if (!m.other && fi && (arr ? here(fi.d) && fi.o : here(fi.o) && fi.d)) m.other = { ...(arr ? fi.o : fi.d) };
-      }
-      Object.assign(m, acs.get(hex) || { reg: '', type: '', icaoType: '' });
-      addMove(m);
-      n++;
+    // Nothing at all for a day that's only just finished: OpenSky's batch is probably late; try again in 3 hours.
+    if (gap && !r.total && nowS < st.gap + 2 * 86400) {
+      backfill.next = Date.now() + 3 * 3600_000;
+      return;
     }
-    log(`opensky: ${ap.icao} ${st.dir}s ${new Date(begin * 1000).toISOString().slice(0, 10)}..${new Date((end - 1) * 1000).toISOString().slice(0, 10)}: ${n}`);
-    // Arrivals then departures for the same two days, then the two days before.
-    if (arr) st.dir = 'departure';
+    for (const m of r.moves) addMove(m);
+    log(`opensky ${gap ? 'gap fill' : 'history'}: ${ap.icao} ${dir}s ${ymd(begin)}${gap ? '' : '..' + ymd(end - 1)}: ${r.moves.length} added of ${r.total}`);
+    if (gap) {
+      st.gapAdded += r.moves.length;
+      if (dir === 'arrival') st.gapDir = 'departure';
+      else Object.assign(st, { gapDir: 'arrival', gap: st.gap + 86400 });
+    } else if (dir === 'arrival') st.dir = 'departure';
     else Object.assign(st, { dir: 'arrival', at: begin });
     writeJson(osFile(ap.icao), st);
-    Object.assign(backfill, { error: null, next: Date.now() + 60_000, from: st.at * 1000, to: st.until * 1000 });
+    Object.assign(backfill, { error: null, next: Date.now() + 60_000 });
   } catch (e) {
     backfill.error = e.message;
     backfill.next = Date.now() + 15 * 60000;
-    log('opensky backfill:', e.message);
+    log('opensky:', e.message);
   } finally {
     backfill.busy = false;
   }
 }
 const backfillInfo = () => {
   const ap = settings.airport, st = ap ? readJson(osFile(ap.icao), null) : null;
-  return { state: backfill.state, error: backfill.error, from: st?.at ? st.at * 1000 : null, to: st?.until ? st.until * 1000 : null, days: OS_DAYS };
+  return { state: backfill.state, error: backfill.error, from: st?.at ? st.at * 1000 : null, to: st?.until ? st.until * 1000 : null, days: OS_DAYS,
+    gapThrough: st?.gap && st.gap > st.until ? (st.gap - 86400) * 1000 : null, gapAdded: st?.gapAdded || 0 };
 };
 
 // ---- airport stats ----
