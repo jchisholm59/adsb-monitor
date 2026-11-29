@@ -900,7 +900,7 @@ function loadMoves(icao) {
     for (const l of fs.readFileSync(movesFile(icao), 'utf8').split('\n')) {
       if (!l) continue;
       try {
-        moves.push(JSON.parse(l));
+        moves.push(fixAirline(JSON.parse(l)));
       } catch (e) {}
     }
   } catch (e) {}
@@ -909,6 +909,7 @@ function loadMoves(icao) {
 }
 function addMove(m) {
   if (movesIcao !== settings.airport?.icao) return;
+  fixAirline(m);
   let i = moves.length;
   while (i > 0 && moves[i - 1].t > m.t) i--;
   moves.splice(i, 0, m);
@@ -919,6 +920,48 @@ function addMove(m) {
 const csInfo = new Map(), hexInfo = new Map();
 const AIRLINES_FILE = path.join(DATA_DIR, 'airlines.json');
 const airlineNames = readJson(AIRLINES_FILE, {}); // ICAO code -> {name, iata}, for callsigns adsbdb has no route for
+// Airline names and IATA codes by ICAO code from Virtual Radar Server's standing data (community-maintained, much better
+// than adsbdb's on regional and charter carriers: adsbdb has PVL as an Italian operator and ROU as a Chilean one, which
+// are PAL Airlines and Air Canada Rouge). Refreshed weekly into data/airlines-vrs.json.
+const VRS_URL = 'https://raw.githubusercontent.com/vradarserver/standing-data/main/airlines/schema-01/airlines.csv';
+const VRS_FILE = path.join(DATA_DIR, 'airlines-vrs.json');
+let vrs = readJson(VRS_FILE, null)?.map || {};
+async function loadVrs() {
+  const c = readJson(VRS_FILE, null);
+  if (c && Date.now() - c.at < 7 * 86400_000) return;
+  try {
+    const r = await fetchT(VRS_URL, {}, 30_000);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const map = {};
+    let cols = null;
+    for (const line of (await r.text()).replace(/^\uFEFF/, '').split(/\r?\n/)) {
+      const f = (line.match(/("([^"]|"")*"|[^,]*)(,|$)/g) || []).map((x) => x.replace(/,$/, '').replace(/^"|"$/g, '').replace(/""/g, '"'));
+      if (!cols) {
+        cols = f;
+        continue;
+      }
+      const row = Object.fromEntries(cols.map((k, i) => [k, f[i]]));
+      if (/^[A-Z]{3}$/.test(row.ICAO || '') && row.Name && !map[row.ICAO]) map[row.ICAO] = { name: row.Name, iata: row.IATA || '' };
+    }
+    if (Object.keys(map).length < 1000) throw new Error('too few airlines');
+    vrs = map;
+    writeJson(VRS_FILE, { at: Date.now(), map });
+    for (const m of moves) fixAirline(m);
+    log(`airlines: ${Object.keys(map).length} from Virtual Radar Server`);
+  } catch (e) {
+    log('airline table:', e.message);
+  }
+}
+// A movement's airline name and flight number: VRS first (its IATA code + the callsign's number), else adsbdb's.
+function fixAirline(m) {
+  const al = AIRLINE_CS.exec(m.cs || '');
+  if (!al) return m;
+  const v = vrs[al[1]];
+  if (v?.name) m.aln = v.name;
+  if (v?.iata) m.fn = v.iata + al[2].replace(/^0+(?=\d)/, '');
+  else if (m.fn && !/^[A-Z0-9]{2}\d/.test(m.fn)) m.fn = '';
+  return m;
+}
 async function flightInfo(cs) {
   const c = csInfo.get(cs);
   if (c && Date.now() - c.t < 12 * 3600_000) return c.v;
@@ -1293,7 +1336,7 @@ function airportStats(period, at, filter = {}) {
     if (m.how === 'seen') tot.seen++;
     if (m.how === 'opensky') tot.opensky++;
     const ak = m.al || '';
-    const a = airlines.get(ak) || { code: ak, name: m.al ? m.aln || airlineNames[m.al]?.name || m.al : 'Private, charter and other', arr: 0, dep: 0 };
+    const a = airlines.get(ak) || { code: ak, name: m.al ? m.aln || vrs[m.al]?.name || airlineNames[m.al]?.name || m.al : 'Private, charter and other', arr: 0, dep: 0 };
     a[m.dir]++;
     airlines.set(ak, a);
     if (!m.al) tot.other++;
@@ -1388,7 +1431,7 @@ function airportSchedule(days = 56, filter = {}) {
       }
     }
     out.push({
-      dir: last.dir, cs: last.cs, fn: top((m) => m.fn) || last.fn || '', al: last.al, aln: last.aln || airlineNames[last.al]?.name || last.al,
+      dir: last.dir, cs: last.cs, fn: top((m) => m.fn) || last.fn || '', al: last.al, aln: last.aln || vrs[last.al]?.name || airlineNames[last.al]?.name || last.al,
       other, time: Math.round(mean), spread: Math.round(spread), days: wd, flew, seen: byDay.size, expected,
       rate: expected ? Math.min(1, byDay.size / expected) : 0, first: ms[0].t, last: last.t, type: top((m) => m.icaoType || m.type), regular, next,
     });
@@ -1657,6 +1700,8 @@ poll();
 setInterval(saveCoverage, SAVE_MS);
 loadDb();
 loadAirport();
+loadVrs();
+setInterval(loadVrs, 86400_000);
 setInterval(loadDb, 86400_000); // re-downloads when the file is a week old
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
