@@ -122,6 +122,9 @@ then find **ADS-B Monitor** in the Add-on Store and **Install**.
   last eight weeks: each airline's timetable here with the usual time, days of the week, how reliably it runs and when
   it's next expected. Needs adsb-monitor (it logs around the clock, in `data/airport-<ICAO>.jsonl`). The owner picks
   the airport from the ones nearest the receiver (or `AIRPORT` in `.env`); set `TZ` to the airport's time zone.
+  With a free [OpenSky Network](https://opensky-network.org) account (`OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET`),
+  it also fills in the 90 days before it started logging from OpenSky's archive (marked ◦), so the schedule is there
+  from day one.
 - **Coverage**: polar chart of the farthest position heard in each 5° of bearing, for three altitude bands, over
   today / 7 days / 30 days / all time, with records and per-day charts.
 - **Alerts**: everything below, as switches, plus a test button and the alert log.
