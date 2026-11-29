@@ -2330,7 +2330,7 @@ class SkyAwareCard extends HTMLElement {
           bf.gapThrough ? `Flights this receiver missed added from OpenSky nightly (${num(bf.gapAdded)} so far, through ${day(bf.gapThrough)}).` : "Flights this receiver misses are added from OpenSky each night."].join(" ");
     let h = `<div class="panel aphead"><ha-icon icon="mdi:airport" style="color:var(--primary-color);--mdc-icon-size:28px"></ha-icon>
       <div style="flex:1;min-width:200px"><div style="font-size:1.05em">${ap ? `<b>${esc(ap.iata || ap.icao)}</b> · ${esc(ap.name)}` : "No local airport chosen"}</div>
-        <div class="muted" style="font-size:.8em">${ap ? `${esc(ap.icao)} · ${since ? `logging since ${esc(new Date(since).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }))}${count !== undefined ? ` · ${num(count)} movements` : ""}` : "nothing logged yet: arrivals and departures appear here as the receiver sees them"}` : ""}</div>
+        <div class="muted" style="font-size:.8em">${ap ? `${esc(ap.icao)} · ${since ? `records since ${esc(new Date(since).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }))}${count !== undefined ? ` · ${num(count)} movements` : ""}` : "nothing logged yet: arrivals and departures appear here as the receiver sees them"}` : ""}</div>
         ${ap && bfLine ? `<div class="muted" style="font-size:.75em">${esc(bfLine)}</div>` : ""}</div>
       ${admin ? `<button class="btn" data-ap="pick"><ha-icon icon="mdi:swap-horizontal"></ha-icon>${ap ? "Change airport" : "Choose airport"}</button>` : ""}</div>`;
     if (this._apPick && admin) {
