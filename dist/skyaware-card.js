@@ -2218,7 +2218,7 @@ class SkyAwareCard extends HTMLElement {
         return this._renderAirport(true);
       } else if (k === "pick") {
         this._apPick = !this._apPick;
-        if (this._apPick && !this._apNear) this._loadNearby();
+        if (this._apPick && !this._apNear) this._loadNearby(); // again after a failure
         return this._renderAirport(true);
       } else if (k === "set") return this._setAirport(v || this.$("ap-code")?.value);
       else return;
@@ -2269,16 +2269,24 @@ class SkyAwareCard extends HTMLElement {
       this._apErr = null;
     } catch (e) {
       if (seq !== this._apSeq) return;
-      this._apErr = /HTTP 404/.test(e.message) ? "This adsb-monitor doesn't log airport traffic yet: update it to 1.17 or later." : `Can't reach adsb-monitor (${e.message || e}).`;
+      this._apErr = /HTTP 404/.test(e.message) ? this._apNotFound() : `Can't reach adsb-monitor (${e.message || e}).`;
     }
     this._renderAirport();
   }
 
+  // The monitor answered 404 to an airport request: it predates the tab, or something else holds its address.
+  _apNotFound() {
+    return `What answers at ${this._config.monitor.join(" or ")} has no Local Airport data (404): an adsb-monitor older than 1.17, or another program. Already updated? An old copy may still be running there, keeping the new one from starting: check adsb-monitor's log for "already in use", and that the card's monitor address is the right machine.`;
+  }
+
   async _loadNearby() {
+    this._apNear = null;
+    this._apNearErr = "";
+    this._renderAirport(true);
     try {
       this._apNear = (await this._mon("/api/airport/nearby"))?.nearby || [];
     } catch (e) {
-      this._apNear = [];
+      this._apNearErr = /HTTP 404/.test(e.message) ? "Can't list them: this monitor has no airport lookup (see below)." : `Can't list them (${e.message || e}).`;
     }
     this._renderAirport(true);
   }
@@ -2293,7 +2301,10 @@ class SkyAwareCard extends HTMLElement {
       Object.assign(this, { _apMsg: "", _apPick: false, _apAt: null, _apF: { al: "", dir: "", q: "" }, _apAlList: null, _apSched: null });
       this._loadMonitor(); // landing alerts follow the airport
     } catch (e) {
-      this._apMsg = /404/.test(e.message) ? `No airport ${code} in OurAirports` : /401/.test(e.message) ? "Sign in on the Alerts tab to change the airport" : e.message;
+      // 404 is "no such airport" only if the monitor has the airport requests at all.
+      const known = /404/.test(e.message) && (await this._mon("/api/airport/stats").then(() => true, () => false));
+      this._apMsg = known ? `No airport ${code} in OurAirports` : /404/.test(e.message) ? `Couldn't set ${code}: this monitor has no airport lookup (see below).`
+        : /401/.test(e.message) ? "Sign in on the Alerts tab to change the airport" : e.message;
     }
     this._loadAirportTab(true);
   }
@@ -2335,7 +2346,7 @@ class SkyAwareCard extends HTMLElement {
       ${admin ? `<button class="btn" data-ap="pick"><ha-icon icon="mdi:swap-horizontal"></ha-icon>${ap ? "Change airport" : "Choose airport"}</button>` : ""}</div>`;
     if (this._apPick && admin) {
       h += `<div class="panel" style="margin-top:8px"><h4>Airports with airline service nearest your receiver</h4>
-        <div class="fchips">${this._apNear ? this._apNear.map((x) => `<button data-ap="set" data-v="${esc(x.icao)}" title="${esc(x.icao)} · ${esc(x.name)}${x.city ? ", " + esc(x.city) : ""}"><b>${esc(x.iata || x.icao)}</b> ${esc(x.city || x.name)} <span class="n">${num(x.d)} nm</span></button>`).join("") || `<span class="muted" style="font-size:.85em">None within 300 nm</span>` : `<span class="muted" style="font-size:.85em">Looking them up (a minute the first time)…</span>`}</div>
+        <div class="fchips">${this._apNear ? this._apNear.map((x) => `<button data-ap="set" data-v="${esc(x.icao)}" title="${esc(x.icao)} · ${esc(x.name)}${x.city ? ", " + esc(x.city) : ""}"><b>${esc(x.iata || x.icao)}</b> ${esc(x.city || x.name)} <span class="n">${num(x.d)} nm</span></button>`).join("") || `<span class="muted" style="font-size:.85em">None within 300 nm</span>` : `<span class="muted" style="font-size:.85em">${esc(this._apNearErr || "Looking them up (a minute the first time)…")}</span>`}</div>
         <div class="arow" style="border:none;margin-top:6px"><input type="text" id="ap-code" placeholder="or an ICAO / IATA code" maxlength="6" style="width:170px;text-transform:uppercase">
           <button class="btn pri" data-ap="set"><ha-icon icon="mdi:check"></ha-icon>Use this airport</button>
           <span class="muted" style="font-size:.8em">${esc(this._apMsg || "Landing alerts follow it too. Each airport keeps its own log.")}</span></div></div>`;
