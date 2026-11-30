@@ -1691,6 +1691,18 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// A port that's taken is usually an older copy still running: it keeps answering (with the new dashboard files, but none
+// of the new requests) while this one restarts over and over, so say so plainly in the log.
+server.on('error', (e) => {
+  if (e.code !== 'EADDRINUSE') throw e;
+  console.error(`${new Date().toISOString()} port ${PORT} is already in use, so adsb-monitor can't start.
+  Another program, often an older copy of adsb-monitor, is answering there instead of this one.
+  Find it:  sudo ss -ltnp 'sport = :${PORT}'   (macOS: sudo lsof -nP -iTCP:${PORT} -sTCP:LISTEN)
+  Look for a second copy in pm2 list, sudo pm2 list, systemd, Docker or a Home Assistant add-on; stop it, then
+  restart this one. Or give this one another port: PORT in .env.`);
+  process.exit(1);
+});
+
 server.listen(PORT, () => log(`adsb-monitor on :${PORT} (dashboard at /), ${AGG ? `aircraft from ${AGG.name} (${RADIUS_NM} nm around LAT/LON)` : `PiAware ${PIAWARE}${SKYAWARE}${SOURCE !== 'piaware' ? ` (unknown SOURCE=${SOURCE}: use piaware, adsb.lol or adsb.fi)` : ''}`}, alerts: ${[HA_WEBHOOK && 'HA webhook', NTFY_URL && 'ntfy'].filter(Boolean).join(' + ') || 'none set'}, ${AUTH.required ? 'guests read-only (ADMIN_PASSWORD set)' : 'no sign-in (ADMIN_PASSWORD not set)'}`));
 setInterval(poll, POLL_MS);
 setInterval(backfillStep, 20_000); // OpenSky history, one request a minute at most
